@@ -1,0 +1,13 @@
+{
+  "identifier": "companion",
+  "description": "Companion-only window controls and bounded chat submission. No filesystem, terminal, settings, provider, Git or approval commands.",
+  "windows": [
+    "companion"
+  ],
+  "permissions": [
+    "allow-companion-state",
+    "allow-companion-action",
+    "allow-companion-submit",
+    "allow-companion-subscribe"
+  ]
+}

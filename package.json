@@ -1,0 +1,121 @@
+{
+  "name": "cloudcode-local-companion",
+  "version": "1.0.79",
+  "description": "Local Windows coding workspace with selectable private and connected AI modes",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "vite build",
+    "lint": "eslint src desktop server --max-warnings 0",
+    "typecheck": "tsc --noEmit",
+    "start": "node server/index.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "desktop": "electron desktop/main.mjs",
+    "smoke:desktop": "electron build/smoke-desktop.cjs && electron build/smoke-git-auth.cjs && electron build/smoke-issue-task.cjs && electron build/smoke-chat-ui.cjs && electron build/smoke-repo-browser.cjs && electron build/smoke-resources.cjs",
+    "verify": "pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm smoke:desktop",
+    "candidate": "node build/create-candidate.mjs",
+    "package:win": "pnpm verify && electron-builder --win dir && powershell.exe -NoProfile -ExecutionPolicy Bypass -File build/package-installer.ps1",
+    "rust:ui:dev": "vite --config vite.rust.config.mjs",
+    "rust:ui:build": "vite build --config vite.rust.config.mjs",
+    "rust:dev": "node build/run-rust.mjs dev",
+    "rust:build": "node build/run-rust.mjs build --no-bundle",
+    "rust:check": "node build/run-rust.mjs check",
+    "rust:test": "node build/run-rust.mjs test",
+    "rust:fmt": "node build/run-rust.mjs fmt",
+    "rust:info": "node build/run-rust.mjs info",
+    "rust:smoke:ui": "pnpm rust:ui:build && electron build/smoke-rust-ui.cjs",
+    "rust:build:debug": "node build/run-rust.mjs build --no-bundle --debug",
+    "rust:smoke:update": "pnpm rust:test native_update_ -- --ignored --nocapture",
+    "rust:smoke:native": "node build/smoke-rust-native.mjs",
+    "rust:verify": "node build/verify-rust.mjs",
+    "rust:stage:update": "node build/stage-native-update.mjs",
+    "rust:production:check": "node build/check-rust-production.mjs",
+    "rust:smoke:forge": "electron build/smoke-native-forge.cjs",
+    "rust:smoke:git-helper": "pnpm rust:test native_git_helper_uses_only_operation_credentials -- --ignored --nocapture",
+    "rust:test:remote-clone": "node build/test-remote-clone.mjs",
+    "rust:smoke:source": "electron build/smoke-native-source.cjs",
+    "rust:smoke:rebase": "pnpm rust:test native_rebase_ -- --ignored --nocapture",
+    "rust:smoke:tasks": "electron build/smoke-native-tasks.cjs",
+    "rust:smoke:mcp": "electron build/smoke-native-mcp.cjs",
+    "rust:smoke:comfy": "electron build/smoke-native-comfy.cjs",
+    "rust:smoke:images": "electron build/smoke-native-images.cjs",
+    "rust:smoke:companion": "electron build/smoke-native-pet.cjs",
+    "rust:production:verify": "node build/verify-rust-production.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.1",
+    "@mozilla/readability": "^0.6.0",
+    "@tauri-apps/api": "^2.12.4",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "linkedom": "^0.18.14",
+    "lucide-react": "^0.468.0",
+    "node-pty": "1.1.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "turndown": "^7.2.4"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.3",
+    "@tauri-apps/cli": "^2.12.4",
+    "@types/react": "^18.3.31",
+    "@types/react-dom": "^18.3.7",
+    "@typescript-eslint/eslint-plugin": "^8.71.2",
+    "@typescript-eslint/parser": "^8.71.2",
+    "electron": "^38.2.1",
+    "electron-builder": "^26.0.12",
+    "eslint": "^10.13.0",
+    "postcss": "^8.5.6",
+    "tailwindcss": "^4.3.3",
+    "typescript": "^5.9.3",
+    "vite": "^6.4.1"
+  },
+  "main": "desktop/main.mjs",
+  "build": {
+    "appId": "org.cloudcode.local",
+    "productName": "CloudCode Local",
+    "npmRebuild": false,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "desktop/**/*",
+      "server/**/*",
+      "dist/**/*",
+      "agents/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "vendor/obscura/win32-x64",
+        "to": "obscura",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "vendor/obscura/LICENSE",
+        "to": "obscura/LICENSE"
+      },
+      {
+        "from": "vendor/obscura/NOTICE.md",
+        "to": "obscura/NOTICE.md"
+      }
+    ],
+    "asar": true,
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "artifactName": "CloudCode-Local-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true
+    }
+  }
+}

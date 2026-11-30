@@ -1,0 +1,38 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "CloudCode",
+  "version": "1.0.79",
+  "identifier": "org.cloudcode.rust.preview",
+  "build": {
+    "beforeDevCommand": "pnpm rust:ui:dev",
+    "devUrl": "http://localhost:1420/index.rust.html",
+    "beforeBuildCommand": "pnpm rust:ui:build",
+    "frontendDist": "../dist-rust"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "CloudCode",
+        "url": "index.rust.html",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 900,
+        "minHeight": 600,
+        "decorations": false,
+        "backgroundColor": "#0f0f10"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'",
+      "capabilities": [
+        "main",
+        "companion"
+      ],
+      "devCsp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost http://localhost:1420 ws://localhost:1420; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'"
+    }
+  },
+  "bundle": {
+    "active": false
+  }
+}

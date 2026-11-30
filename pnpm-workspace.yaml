@@ -1,0 +1,12 @@
+allowBuilds:
+  '@parcel/watcher': false
+  '@swc/core': false
+  better-sqlite3: false
+  electron: true
+  electron-winstaller: true
+  esbuild: true
+  keytar: false
+  node-pty: true
+  omniroute: false
+  onnxruntime-node: false
+  protobufjs: false

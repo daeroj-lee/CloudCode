@@ -1,0 +1,4 @@
+import {createServer} from 'node:http';
+let id, cancelled=false;
+const mode=process.argv[2];
+const server=createServer(async(req,res)=>{let body='';for await(const chunk of req)body+=chunk;res.setHeader('Content-Type','application/json');if(req.url==='/system_stats')return res.end('{}');if(req.url==='/prompt'){id=JSON.parse(body).prompt_id;return res.end(JSON.stringify({prompt_id:id}));}if(req.url.startsWith('/api/jobs/')){cancelled=true;return res.end('{"cancelled":true}');}if(req.url.startsWith('/history/'))return res.end(JSON.stringify(mode==='slow'?{}:{[id]:{status:{completed:true},outputs:{a:{images:[{filename:'fixture.png',type:'output',subfolder:''}]}}}}));if(req.url.startsWith('/view')){res.setHeader('Content-Type','image/png');return res.end(Buffer.from('fixture-output'));}res.statusCode=404;res.end('{}');});server.listen(0,'127.0.0.1',()=>console.log('http://127.0.0.1:'+server.address().port));

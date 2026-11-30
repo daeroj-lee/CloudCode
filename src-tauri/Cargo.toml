@@ -1,0 +1,43 @@
+[package]
+name = "cloudcode-rust-preview"
+version = "1.0.79"
+edition = "2021"
+publish = false
+
+[workspace]
+members = ["core"]
+resolver = "2"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "~2.12", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+regex = "1"
+scraper = "=0.24.0"
+cloudcode-core = { path = "core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "io-util"] }
+futures-util = "0.3"
+portable-pty = "0.9"
+keyring = { version = "3.6", features = ["windows-native"] }
+sha2 = "0.10"
+base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "=0.39.1"
+windows-core = "=0.62.2"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
