@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -50,7 +51,7 @@ test('managed Autoroute starts on loopback without a shell and never exposes its
     ] });
     throw new Error(`Unexpected URL ${url}`);
   };
-  const apiKey = 'sk-cloudcode_test_fixture_f0504105638cebd0';
+  const apiKey = 'sk-cloudcode-' + randomBytes(32).toString('hex');
   const runtimeExecutable = path.join(root, 'node-runtime', 'node-v24.19.0-win-arm64', 'node.exe');
   const service = new AutorouteService({ dataRoot: root, apiKey, fetchImpl, spawnImpl, resourcesPath: '',
     env: { ELECTRON_RUN_AS_NODE: '1', Path: 'C:\\Windows' },
@@ -86,7 +87,7 @@ test('startup failure preserves the child diagnostic and reports it to the setti
   const child = new EventEmitter();
   child.stdout = stream();
   child.stderr = stream();
-  const apiKey = 'sk-cloudcode_test_fixture_f0504105638cebd0';
+  const apiKey = 'sk-cloudcode-' + randomBytes(32).toString('hex');
   const states = [];
   const service = new AutorouteService({ dataRoot: root, apiKey, resourcesPath: '',
     fetchImpl: async () => { throw new Error('not listening'); },
@@ -120,7 +121,7 @@ test('isolated validation can use a separate loopback port and copied data direc
   let health = 0;
   const dataDirectory = path.join(root, 'isolated-data');
   const service = new AutorouteService({ dataRoot: root, dataDirectory, port: 20129,
-    apiKey: 'sk-cloudcode_test_fixture_f0504105638cebd0', runtimeResolver: async () => ({ executable: 'managed-node.exe' }),
+    apiKey: 'sk-cloudcode-' + randomBytes(32).toString('hex'), runtimeResolver: async () => ({ executable: 'managed-node.exe' }),
     spawnImpl: (executable, args, options) => {
       calls.push({ executable, args, options });
       if (executable === 'taskkill.exe') { const killer = new EventEmitter(); queueMicrotask(() => killer.emit('close', 0)); return killer; }

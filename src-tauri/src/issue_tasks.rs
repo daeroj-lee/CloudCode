@@ -270,9 +270,8 @@ impl Tasks {
     }
 }
 pub fn bound(runtime: &Runtime, workspace: Uuid) -> Result<(Value, Connection)> {
-    let binding = sc::binding(&runtime.store, workspace)?.ok_or(
-        "Clone or open this repository with the exact Personal or Work profile first.",
-    )?;
+    let binding = sc::binding(&runtime.store, workspace)?
+        .ok_or("Clone or open this repository with the exact Personal or Work profile first.")?;
     let connection =
         sc::profile(&runtime.forge, &Some(binding.clone()))?.ok_or("Missing exact connection.")?;
     Ok((binding, connection))

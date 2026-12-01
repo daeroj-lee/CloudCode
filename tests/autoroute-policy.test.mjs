@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { connectionModels, connectedRoutePlan } from '../desktop/autoroute-policy.mjs';
 import { AutorouteService } from '../desktop/autoroute-service.mjs';
 
@@ -29,7 +30,7 @@ test('managed routing excludes failed and inactive connections and repairs only 
   const calls = [];
   let repaired = false;
   const json = (data, status = 200) => new Response(JSON.stringify(data), { status });
-  const service = new AutorouteService({ dataRoot: '/unused', apiKey: 'sk-cloudcode_test_fixture_f0504105638cebd0',
+  const service = new AutorouteService({ dataRoot: '/unused', apiKey: 'sk-cloudcode-' + randomBytes(32).toString('hex'),
     getProviderRecords: () => [{ service: 'groq', name: 'Groq', key: 'saved-key-not-for-renderer' }],
     fetchImpl: async (url, options) => {
       const endpoint = new URL(url).pathname; calls.push({ endpoint, method: options.method || 'GET', body: options.body });

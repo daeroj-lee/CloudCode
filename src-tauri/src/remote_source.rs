@@ -440,7 +440,8 @@ print(json.dumps({'path':str(root)}))
     #[test]
     #[ignore = "Live SSH test creates and removes only a UUID-named temporary fixture; no remote publishing"]
     fn live_ssh_source_control_and_worktrees() {
-        let alias = std::env::var("CLOUDCODE_TEST_SSH_ALIAS").expect("Set CLOUDCODE_TEST_SSH_ALIAS");
+        let alias =
+            std::env::var("CLOUDCODE_TEST_SSH_ALIAS").expect("Set CLOUDCODE_TEST_SSH_ALIAS");
         let id = Uuid::new_v4();
         let created = fixture(&alias, id, "create").unwrap();
         let _cleanup = Cleanup(alias.clone(), id);
@@ -683,7 +684,8 @@ print(json.dumps({'path':str(root)}))
     #[test]
     #[ignore = "Live SSH structured rebase in a disposable UUID-named repository; no publishing"]
     fn live_ssh_structured_rebase_preserves_recovery() {
-        let alias = std::env::var("CLOUDCODE_TEST_SSH_ALIAS").expect("Set CLOUDCODE_TEST_SSH_ALIAS");
+        let alias =
+            std::env::var("CLOUDCODE_TEST_SSH_ALIAS").expect("Set CLOUDCODE_TEST_SSH_ALIAS");
         let fixture_id = Uuid::new_v4();
         let created = fixture(&alias, fixture_id, "create").unwrap();
         let _cleanup = Cleanup(alias.clone(), fixture_id);

@@ -15,7 +15,7 @@
     "test": "node --test tests/*.test.mjs",
     "desktop": "electron desktop/main.mjs",
     "smoke:desktop": "electron build/smoke-desktop.cjs && electron build/smoke-git-auth.cjs && electron build/smoke-issue-task.cjs && electron build/smoke-chat-ui.cjs && electron build/smoke-repo-browser.cjs && electron build/smoke-resources.cjs",
-    "verify": "pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm smoke:desktop",
+    "verify": "pnpm lint && pnpm typecheck && pnpm build && pnpm test && pnpm smoke:desktop",
     "candidate": "node build/create-candidate.mjs",
     "package:win": "pnpm verify && electron-builder --win dir && powershell.exe -NoProfile -ExecutionPolicy Bypass -File build/package-installer.ps1",
     "rust:ui:dev": "vite --config vite.rust.config.mjs",

@@ -39,7 +39,7 @@ app.on('browser-window-created', (_event, window) => {
       });
       mock('cloudcode-git:profiles', () => ['Default', 'Personal', 'Work']);
       mock('cloudcode-git:connection-status', connection => ({ authenticated: true, account: connection.profile === 'Work' ? 'company-account' : 'personal-account' }));
-      mock('cloudcode-forge:repositories', (connection, page) => { calls.push(connection); if (page === 2) return { repositories: [{ id: 'repo-2', name: 'Work/Older-Repository', url: 'https://github.com/Work/Older-Repository.git', branch: 'main' }, ...Array.from({ length: 16 }, (_, i) => ({ id: `extra-${i}`, name: `Work/Fixture-${i}`, branch: 'main' }))], nextPage: null }; return { repositories: [{ id: 'repo-1', name: 'example-org/example-services', url: 'https://github.com/example-org/example-services.git', branch: 'main', private: true }], nextPage: 2 }; });
+      mock('cloudcode-forge:repositories', (connection, page) => { calls.push(connection); if (page === 2) return { repositories: [{ id: 'repo-2', name: 'example-org/Older-Repository', url: 'https://github.com/example-org/Older-Repository.git', branch: 'main' }, ...Array.from({ length: 16 }, (_, i) => ({ id: `extra-${i}`, name: `example-org/Fixture-${i}`, branch: 'main' }))], nextPage: null }; return { repositories: [{ id: 'repo-1', name: 'example-org/example-services', url: 'https://github.com/example-org/example-services.git', branch: 'main', private: true }], nextPage: 2 }; });
       mock('cloudcode-forge:issues', () => [{ id: 'issue-7', number: 7, title: 'Fix fixture', state: 'open' }]);
       mock('cloudcode-forge:issue', async connection => { calls.push(connection); if (delayIssue) await new Promise(resolve => setTimeout(resolve, 200)); return { id: 'issue-7', number: 7, title: 'Fix fixture', body: 'Issue detail fixture', comments: [{ id: 'comment-1', author: 'reviewer', body: 'Expected fixture comment' }] }; });
       mock('cloudcode-forge:change-requests', connection => { calls.push(connection); return { requests: [{ id: 'pr-9', number: 9, title: 'PR fixture', sourceBranch: 'fix', targetBranch: 'main', state: 'open', author: 'reviewer' }], nextPage: null }; });
@@ -53,9 +53,9 @@ app.on('browser-window-created', (_event, window) => {
         if(document.querySelector('[aria-label="Connection profile"]').value!=='Work')throw new Error('Company profile not restored');
         await wait(()=>button('Search repositories') && !button('Search repositories').disabled);
         button('Search repositories').click();
-        await wait(()=>document.body.innerText.includes('Work/Older-Repository'));
+        await wait(()=>document.body.innerText.includes('example-org/Older-Repository'));
         const search = document.querySelector('[aria-label="Search repositories"]');
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(search,'Work/'); search.dispatchEvent(new Event('input',{bubbles:true}));
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(search,'example-org/'); search.dispatchEvent(new Event('input',{bubbles:true}));
         const list = document.querySelector('[data-repository-list]'); list.scrollTop=180; list.dispatchEvent(new Event('scroll'));
         await new Promise(resolve=>setTimeout(resolve,80));
         (await wait(()=>button('Pull Requests'))).click();
@@ -93,9 +93,9 @@ app.on('browser-window-created', (_event, window) => {
         await wait(()=>document.body.innerText.includes('Expected PR detail') && !document.querySelector('[aria-label="New pull request"]'));
         button('Back to repositories').click();
         await wait(()=>button('Search repositories'));
-        if(document.querySelector('[aria-label="Search repositories"]').value!=='Work/') throw new Error('Search was lost');
+        if(document.querySelector('[aria-label="Search repositories"]').value!=='example-org/') throw new Error('Search was lost');
         if(document.querySelector('[data-repository-list]').scrollTop!==180) throw new Error('Repository scroll was lost');
-        if(!document.body.innerText.includes('Work/Older-Repository')) throw new Error('Loaded repositories lost');
+        if(!document.body.innerText.includes('example-org/Older-Repository')) throw new Error('Loaded repositories lost');
         button('Issues').click();
         (await wait(()=>[...document.querySelectorAll('button')].find(item=>item.textContent.includes('#7 Fix fixture')))).click();
         await wait(()=>button('Back to issues'));

@@ -51,6 +51,19 @@ Open the complete local URL printed by the companion. It contains a new secret l
 
 The default startup is **discovery only**. All hosts appear locked. Reading, refreshing, and selecting hosts never starts SSH. No connection is attempted during startup or tests.
 
+## Native release verification
+
+Use Windows with Python, the Rust MSVC toolchain, the Visual Studio C++ build tools, a Windows SDK, and WebView2. A production run also needs the installed Rust CloudCode app for comparison, saved local Ollama and Groq connections for the live model probe, and an authorized OpenSSH alias for the disposable remote editor fixture.
+
+```powershell
+pnpm install --frozen-lockfile
+pwsh -NoProfile -File build/fetch-obscura.ps1
+$env:CLOUDCODE_TEST_SSH_ALIAS = Read-Host 'OpenSSH alias for the disposable release test'
+pnpm rust:production:verify
+```
+
+Set `CLOUDCODE_TEST_PYTHON` if the desired Python executable is outside PATH. Keep the installed profile stable while checks run. The gate runs the application and Rust tests, verifies the built executable and rollback, and collects three performance runs per build plus the real five-minute idle shutdown check. The downloaded executable, generated reports, and local settings stay outside Git.
+
 ## Authorize a host yourself
 
 Only do this once you have permission to access the target and its jump hosts. Stop the discovery-only instance first. This command prompts for an exact alias already present in your SSH config:
