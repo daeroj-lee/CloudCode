@@ -611,13 +611,13 @@ pub fn tools(plan: bool) -> Value {
         tool(
             "read_file",
             "Read a workspace text file, at most 3000 characters per request; use nextOffset to continue.",
-            json!({"path":{"type":"string"},"offset":{"type":"integer"}}),
+            json!({"path":{"type":"string","description":"Workspace-relative file path, for example README.md."},"offset":{"type":"integer"}}),
             &["path"],
         ),
         tool(
             "list_directory",
             "List entries inside the active workspace.",
-            json!({"path":{"type":"string"},"offset":{"type":"integer"}}),
+            json!({"path":{"type":"string","description":"Workspace-relative directory path. Use an empty string for the workspace root."},"offset":{"type":"integer"}}),
             &["path"],
         ),
     ];
