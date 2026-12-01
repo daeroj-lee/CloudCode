@@ -1062,3 +1062,20 @@ html[data-window-hidden="true"] *, html[data-window-hidden="true"] *::before, ht
   stroke-width: 1.5;
   flex-shrink: 0;
 }
+
+.native-ssh-dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  max-width: calc(100vw - 2rem);
+  max-height: calc(100vh - 2rem);
+  overflow: auto;
+}
+.native-ssh-dialog::backdrop { background: rgb(0 0 0 / 58%); }
+.native-ssh-dialog .native-ssh-remember {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+}
+.native-ssh-dialog .native-ssh-remember input { width: auto; }
+.native-ssh-dialog summary { cursor: pointer; }

@@ -26,6 +26,7 @@ export const nativeRuntime = {
   saveProvider: (provider: NativeProvider, key?: string) => invoke<void>('runtime_save_provider', { provider, key: key === undefined ? null : key }),
   models: (providerId: string) => invoke<string[]>('runtime_models', { providerId }),
   probe: (providerId: string) => invoke<boolean>('runtime_probe', { providerId }),
+  sshConfigHosts: () => invoke<string[]>('ssh_config_hosts'),
   terminals: (workspaceId: string) => invoke<NativeSession[]>('terminal_list', { workspaceId }),
   open: (workspaceId: string, target: NativeTarget) => invoke<string>('terminal_open', { workspaceId, target }),
   write: (sessionId: string, data: string) => invoke<void>('terminal_write', { sessionId, data }),

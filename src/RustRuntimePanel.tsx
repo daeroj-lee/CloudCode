@@ -10,6 +10,7 @@ import VirtualRows from './VirtualRows.jsx';
 import NativeActivityTimeline from './NativeActivityTimeline';
 import { recentCompanionMessages } from './native-companion-history';
 import NativeAuthDialog from './NativeAuthDialog';
+import NativeSshSetup, { readSshPreference, sshPreferenceKey, type SshBinding, type SshTarget } from './NativeSshSetup';
 import NativeAutoroute from './NativeAutoroute';
 import NativeAgentContext from './NativeAgentContext';
 import NativeRecoveredTasks from './NativeRecoveredTasks';
@@ -66,7 +67,7 @@ const terminalPalette = (element: HTMLElement) => {
 
 const label = (target: NativeTarget) => target.kind === 'local' ? 'Local PowerShell' : `SSH: ${target.alias} · ${target.root}`;
 
-export default function RustRuntimePanel({ workspaceId, workspaceName, theme, chatId, terminalHost, repositoryDraft, onDraftConsumed }: { workspaceId: string; workspaceName?: string; theme?: 'current' | 'dark' | 'light'; chatId?: string; terminalHost?: HTMLElement | null; repositoryDraft?: {text:string}; onDraftConsumed?: () => void }) {
+export default function RustRuntimePanel({ workspaceId, workspaceName, theme, chatId, terminalHost, repositoryDraft, onDraftConsumed, openSshSetup, onSshSetupOpened }: { workspaceId: string; workspaceName?: string; theme?: 'current' | 'dark' | 'light'; chatId?: string; terminalHost?: HTMLElement | null; repositoryDraft?: {text:string}; onDraftConsumed?: () => void; openSshSetup?: boolean; onSshSetupOpened?: () => void }) {
 
   const [otherChatActive, setOtherChatActive] = useState(false);
   const [agentContext,setAgentContext]=useState<AgentContextSelection|null>(null);
@@ -87,12 +88,21 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
 
   const [sessions, setSessions] = useState<NativeSession[]>([]), [sessionId, setSessionId] = useState('');
 
-  const [remote, setRemote] = useState(false), [alias, setAlias] = useState(''), [root, setRoot] = useState('');
-  useEffect(()=>{const binding=(globalThis as typeof globalThis & {cloudCodeDesktop?:{remoteWorkspace?:(id:string)=>{host:string;path:string}|null}}).cloudCodeDesktop?.remoteWorkspace?.(workspaceId);if(binding){setRemote(true);setAlias(binding.host);if(binding.path.startsWith('/'))setRoot(binding.path);}},[workspaceId]);
-
-  const [forwards, setForwards] = useState<{ localPort: number; remotePort: number }[]>([]);
-
+  const binding = (globalThis as typeof globalThis & { cloudCodeDesktop?: {
+    remoteWorkspace?: (id: string) => SshBinding | null;
+  } }).cloudCodeDesktop?.remoteWorkspace?.(workspaceId) || null;
+  const [remoteRequested, setRemoteRequested] = useState(false);
+  const remote = !!binding || remoteRequested;
+  const [sshSetup, setSshSetup] = useState(false);
+  const [rememberedSsh, setRememberedSsh] = useState(() => readSshPreference(workspaceId));
   const [runs, setRuns] = useState<NativeRunSummary[]>([]), [runId, setRunId] = useState(''), [running, setRunning] = useState(false), [resumeId, setResumeId] = useState('');
+  useEffect(() => {
+    if (openSshSetup && !running) {
+      setSshSetup(true);
+      onSshSetupOpened?.();
+    }
+  }, [openSshSetup, onSshSetupOpened, running]);
+
   const resumePreviewRequest = useRef(0);
 
   const [attachments,setAttachments]=useState<{name:string;content:string}[]>([]);
@@ -178,11 +188,9 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
 
           if (selected.current === event.sessionId && previous?.target.kind === 'ssh' && !closing.current.has(previous.id)) {
 
-            closing.current.add(previous.id);
-
             if (activeRun.current) void api.cancel(activeRun.current).catch(() => {});
-
-            void (async () => { await api.close(previous.id); const id = await api.open(workspaceId, { kind: 'local' }); if (!alive) return; setSessions(await api.terminals(workspaceId)); setSessionId(id); setNotice('SSH disconnected. Returned to a local terminal. Reconnect to the same host and explicitly resume any interrupted task.'); })().catch(error => { if (alive) setNotice(message(error)); });
+            setRemoteRequested(true);
+            setNotice('SSH disconnected. Check the terminal output, then reconnect or explicitly open a local terminal.');
 
           }
 
@@ -220,7 +228,7 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
       const history = chatId ? allHistory.filter(run => run.chatId === chatId) : allHistory;
       setAnswer(history.at(-1)?.messages.filter(message => message.role === 'assistant').map(message => message.content || '').join('\n') || '');
       setPrompt(''); setActivity(null); setResumeId(''); setApproval(null); setRunning(false); setRunId(''); setOtherChatActive(false); activeRun.current = '';
-      setProfiles(saved); if (saved.length) setProfile(saved[0]); setConfigOpen(open => open && !saved[0]?.model); setSessions(tabs); setSessionId(tabs.find(tab => !tab.exited)?.id || ''); setRuns(history);
+      setProfiles(saved); if (saved.length) setProfile(saved[0]); setConfigOpen(open => open && !saved[0]?.model); setSessions(tabs); setSessionId((tabs.find(tab => tab.id === selected.current) || tabs.find(tab => !tab.exited))?.id || ''); setRuns(history);
 
       if (state && chatId && state.chatId !== chatId) { setOtherChatActive(true); setNotice('Another chat in this workspace has an active task. Return to that chat to steer, approve, or stop it.'); }
       if (state && (!chatId || state.chatId === chatId)) { activeRun.current = state.runId; setRunId(state.runId); setSessionId(state.sessionId); setRunning(true); setApproval(state.approval); setActivity(state.activity||history.find(run=>run.id===state.runId)?.activity||null); }
@@ -276,11 +284,10 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
 
   const completedResume = runs.some(item => item.id === resumeId && item.status === 'completed');
   const needsTerminal = current?.exited || (remote && current?.target.kind !== 'ssh');
-  const terminalIncomplete = remote && (!alias.trim() || !root.trim());
   const block = otherChatActive ? { text: 'Another chat in this workspace has an active task. Switch to that chat to manage it.' }
     : completedResume ? { text: 'This task is complete. Start a new task to continue.', action: 'new' }
     : !profile.model.trim() ? { text: 'Choose a model before sending.', action: 'model' }
-    : needsTerminal ? { text: terminalIncomplete ? 'Enter an SSH alias and remote directory in Terminal, then open a tab.' : remote ? 'Open an SSH terminal to run a task on the remote host.' : 'The terminal disconnected. Open a new tab to continue.', action: 'terminal' }
+    : needsTerminal ? { text: remote ? 'Open an SSH terminal to run a task on the remote host.' : 'The terminal disconnected. Open a new tab to continue.', action: 'terminal' }
     : imageLoading ? { text: 'Preparing attached images…' }
     : !plan && !ready ? { text: 'Agent tools have not been verified for this model.', action: 'probe' }
     : null;
@@ -295,12 +302,32 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
       setNotice(result ? 'Ready for agent tools.' : 'Chat only: model did not return a tool call. Use Plan Mode or select another model.');
     } finally { setChecking(false); }
   });
-  const openTerminalTab = () => void perform(async () => {
-    const target: NativeTarget = remote ? { kind: 'ssh', alias, root, forwards } : { kind: 'local' };
+  const openTerminal = async (target: NativeTarget) => {
     const id = await api.open(workspaceId, target);
+    setRemoteRequested(target.kind === 'ssh');
     setSessions(await api.terminals(workspaceId));
     setSessionId(id);
-  });
+  };
+  const openTerminalTab = () => void perform(() => openTerminal({ kind: 'local' }));
+  const lastSshTarget = current?.target.kind === 'ssh' ? current.target
+    : sessions.filter(tab => tab.target.kind === 'ssh').at(-1)?.target;
+  const connectSsh = async (target: SshTarget, remember: boolean) => {
+    setNotice('');
+    await openTerminal(target);
+    if (remember) {
+      try {
+        const storage = (globalThis as typeof globalThis & { cloudCodeStorage?: {
+          setItem: (key: string, value: string) => Promise<void>;
+        } }).cloudCodeStorage;
+        const key = sshPreferenceKey(workspaceId), value = JSON.stringify(target);
+        if (storage) await storage.setItem(key, value);
+        else await invoke('ide_setting_write', { key, value });
+        setRememberedSsh(target);
+      } catch {
+        setNotice('SSH terminal opened. CloudCode could not remember this destination.');
+      }
+    }
+  };
 
   const [history,setHistory]=useState<Awaited<ReturnType<typeof api.history>>&{scope:string}>({messages:[],total:0,offset:0,scope:''});
   useEffect(()=>{let alive=true;void api.history(workspaceId,chatId,historyOffset).then(value=>{if(alive)setHistory({...value,scope:historyScope});}).catch(error=>{if(alive)setNotice(message(error));});return()=>{alive=false;};},[workspaceId,chatId,historyScope,historyOffset,historyRevision]);
@@ -402,11 +429,16 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
   useEffect(()=>{const timer=setTimeout(()=>{void invoke('companion_publish',{context:{workspaceId,chatId:chatId||null,providerId:profile.id,agentContext:runs.find(item=>item.id===resumeId)?.context||agentContext,sessionId:sessionId||'00000000-0000-0000-0000-000000000000',workspaceName:workspaceName||workspaceId,provider:profile.name,model:profile.model,plan,busy:running,canSend,approval:Boolean(approval),messages:recentCompanionMessages(runs),streaming:answer.slice(-8000),status:running?'Working':'Ready',notice:notice.slice(0,1000)}}).catch(()=>{});},250);return()=>clearTimeout(timer);},[workspaceId,workspaceName,chatId,profile.id,profile.name,profile.model,sessionId,plan,running,canSend,approval,answer,notice,runs,agentContext,resumeId]);
   const terminalView = <>
 
-    <div className="flex gap-2"><label><input type="checkbox" checked={remote} onChange={event => setRemote(event.target.checked)} />SSH terminal</label>{remote && <><input aria-label="SSH alias" placeholder="SSH host alias" value={alias} onChange={event => setAlias(event.target.value)} /><input aria-label="Remote workspace directory" placeholder="/Users/name/project" value={root} onChange={event => setRoot(event.target.value)} /><button onClick={() => setForwards(items => [...items, { localPort: 3000, remotePort: 3000 }])}>Add forwarding rule</button></>}<button disabled={busy || running || terminalIncomplete} onClick={openTerminalTab}>+ New terminal tab</button></div>
+    <div className="flex flex-wrap gap-2">
+      {!binding && <button type="button" disabled={busy || running} onClick={openTerminalTab}>+ New terminal tab</button>}
+      <button type="button" className="cc-btn cc-btn-secondary" disabled={busy || running}
+        onClick={() => setSshSetup(true)}>{binding ? 'Connect workspace over SSH' : 'Add SSH connection'}</button>
+    </div>
+    {sshSetup && <NativeSshSetup binding={binding}
+      initial={lastSshTarget?.kind === 'ssh' ? lastSshTarget : rememberedSsh}
+      close={() => setSshSetup(false)} connect={connectSsh} />}
 
-    {remote && forwards.map((rule, index) => <div key={index} className="flex gap-2"><label>Remote port<input type="number" min={1} max={65535} value={rule.remotePort} onChange={event => setForwards(items => items.map((item, i) => i === index ? { ...item, remotePort: Number(event.target.value) } : item))} /></label><label>Local port<input type="number" min={1} max={65535} value={rule.localPort} onChange={event => setForwards(items => items.map((item, i) => i === index ? { ...item, localPort: Number(event.target.value) } : item))} /></label><button onClick={() => setForwards(items => items.filter((_, i) => i !== index))}>Remove</button></div>)}
-
-    <div className="flex flex-wrap gap-2">{sessions.map(tab => <div key={tab.id} className="flex gap-1"><button disabled={running} aria-pressed={sessionId === tab.id} onClick={() => setSessionId(tab.id)}>{label(tab.target)}{tab.exited ? ' (disconnected)' : ''}</button><button aria-label="Close terminal tab" disabled={running} onClick={() => void perform(async () => { closing.current.add(tab.id); await api.close(tab.id); buffers.current.delete(tab.id); setSessions(items => items.filter(item => item.id !== tab.id)); if (sessionId === tab.id) setSessionId(''); })}>×</button></div>)}</div>
+    <div className="flex flex-wrap gap-2">{sessions.map(tab => <div key={tab.id} className="flex gap-1"><button disabled={running} aria-pressed={sessionId === tab.id} onClick={() => { setSessionId(tab.id); setRemoteRequested(tab.target.kind === 'ssh'); }}>{label(tab.target)}{tab.exited ? ' (disconnected)' : ''}</button><button aria-label="Close terminal tab" disabled={running} onClick={() => void perform(async () => { closing.current.add(tab.id); await api.close(tab.id); buffers.current.delete(tab.id); setSessions(items => items.filter(item => item.id !== tab.id)); if (sessionId === tab.id) setSessionId(''); })}>×</button></div>)}</div>
 
     <div ref={terminalRoot} className="h-52 min-h-40 shrink-0 rounded-lg bg-neutral-950 p-2 overflow-hidden" aria-label="Native interactive terminal" onPasteCapture={event => { const text = event.clipboardData.getData('text'); if (text.includes('\n') || text.includes('\r')) { event.preventDefault(); event.stopPropagation(); setCommand(text.replace(/\r\n?/g, '\n')); setNotice('Multiline paste is ready below. Review it before pressing Run.'); } }} />
 
@@ -517,7 +549,7 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
         <button type="button" className="cc-btn cc-btn-primary" disabled={busy || checking} onClick={runProbe}>Check agent tools</button>
         <button className="cc-btn cc-btn-secondary" type="button" onClick={() => setPlan(true)}>Switch to Plan Mode</button>
       </>}
-      {block.action === 'terminal' && !terminalIncomplete && <button type="button" disabled={busy} onClick={openTerminalTab}>{remote ? 'Open SSH terminal' : 'Open local terminal'}</button>}
+      {block.action === 'terminal' && <button type="button" disabled={busy} onClick={remote ? () => setSshSetup(true) : openTerminalTab}>{remote ? 'Set up SSH connection' : 'Open local terminal'}</button>}
       {block.action === 'new' && <button className="cc-btn cc-btn-secondary" type="button" onClick={() => { setResumeId(''); setAnswer(''); }}>Start new task</button>}
     </div>}
     <div className="relative">

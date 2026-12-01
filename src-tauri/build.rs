@@ -43,6 +43,7 @@ fn main() {
             "native_update_status",
             "native_update_install",
             "native_update_recover",
+            "ssh_config_hosts",
             "terminal_open",
             "terminal_write",
             "terminal_resize",

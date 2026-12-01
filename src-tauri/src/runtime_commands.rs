@@ -31,6 +31,14 @@ async fn runtime_probe(state: tauri::State<'_, NativeRuntime>, provider_id: Stri
 async fn runtime_cancel_probe(state: tauri::State<'_, NativeRuntime>, provider_id:String) -> Result<()> { runtime(&state)?.cancel_probe(id(&provider_id)?) }
 
 #[tauri::command]
+async fn ssh_config_hosts(window: tauri::WebviewWindow) -> Result<Vec<String>> {
+    if window.label() != "main" {
+        return Err("SSH setup requires the main window.".into());
+    }
+    blocking(crate::ssh_setup::config_hosts).await
+}
+
+#[tauri::command]
 async fn terminal_open(state: tauri::State<'_, NativeRuntime>, app: tauri::AppHandle, window: tauri::WebviewWindow, workspace_id: String, target: execution::Target) -> Result<String> {
     let runtime = runtime(&state)?; let workspace = id(&workspace_id)?;
     execution::validate_target(&target)?;

@@ -23,6 +23,7 @@ mod native_update;
 mod profile_validation;
 mod providers;
 mod rebase;
+mod ssh_setup;
 mod web;
 mod windows_automation;
 include!("task_commands.rs");
@@ -630,7 +631,7 @@ fn main() {
                     if(!document.querySelector('.duck-character'))return;
                     let visible=false;for(let i=0;i<300;i++){if((await invoke('companion_state')).windowVisible){visible=true;break;}await new Promise(resolve=>setTimeout(resolve,20));}if(!visible)return;
                     await new Promise(resolve=>setTimeout(resolve,100));
-                    for(const command of ['bootstrap','runtime_providers','terminal_open','agent_approve','forge_connections','agent_context_catalog','agent_skill_save','legacy_task_list','agent_chat_history','companion_settings','companion_publish','write_file']){
+                    for(const command of ['bootstrap','runtime_providers','ssh_config_hosts','terminal_open','agent_approve','forge_connections','agent_context_catalog','agent_skill_save','legacy_task_list','agent_chat_history','companion_settings','companion_publish','write_file']){
                         let denied=false;try{await invoke(command,{});}catch{denied=true;}if(!denied)return;
                     }
                     let leaked=false;
@@ -721,12 +722,25 @@ fn main() {
                     if(!document.getElementById('native-send-block-reason')?.textContent.includes('Choose a model'))throw new Error('Missing model blocker did not appear');
                     setModel.call(modelInput,'fixture');modelInput.dispatchEvent(new Event('input',{bubbles:true}));
                     for(let i=0;i<100&&document.getElementById('native-send-block-reason');i++)await new Promise(resolve=>setTimeout(resolve,20));
-                    const sshMode=[...document.querySelectorAll('label')].find(label=>label.textContent.trim()==='SSH terminal').querySelector('input');
-                    sshMode.click();
-                    for(let i=0;i<100&&!document.querySelector('[aria-label="SSH alias"]');i++)await new Promise(resolve=>setTimeout(resolve,20));
-                    if(document.querySelector('[aria-label="SSH alias"]')?.value!==''||!document.getElementById('native-send-block-reason')?.textContent.includes('SSH alias'))throw new Error('SSH setup did not explain the missing terminal configuration');
-                    sshMode.click();
-                    for(let i=0;i<100&&document.getElementById('native-send-block-reason');i++)await new Promise(resolve=>setTimeout(resolve,20));
+                    const sshSetupButton=[...document.querySelectorAll('button')].find(button=>button.textContent==='Add SSH connection');
+                    if(!sshSetupButton)throw new Error('Add SSH connection is missing');
+                    sshSetupButton.click();
+                    const sshSetup=()=>document.querySelector('dialog[aria-label="Add SSH connection"][open]');
+                    for(let i=0;i<100&&!sshSetup();i++)await new Promise(resolve=>setTimeout(resolve,20));
+                    const sshForm=sshSetup();
+                    if(!sshForm||sshForm.querySelector('[aria-label="SSH alias"]')?.value!=='')throw new Error('SSH setup did not open with a blank destination');
+                    sshForm.querySelector('button[type="submit"]').click();
+                    for(let i=0;i<100&&!sshForm.querySelector('[role="alert"]');i++)await new Promise(resolve=>setTimeout(resolve,20));
+                    if(!sshForm.querySelector('[role="alert"]')?.textContent.includes('hostname'))throw new Error('SSH setup did not validate a missing destination');
+                    const sshHost=sshForm.querySelector('[aria-label="SSH alias"]');
+                    setModel.call(sshHost,'user@example.com');sshHost.dispatchEvent(new Event('input',{bubbles:true}));
+                    for(let i=0;i<100&&sshHost.value!=='user@example.com';i++)await new Promise(resolve=>setTimeout(resolve,20));
+                    sshForm.querySelector('button[type="submit"]').click();
+                    for(let i=0;i<100&&!sshForm.querySelector('[role="alert"]')?.textContent.includes('absolute remote directory');i++)await new Promise(resolve=>setTimeout(resolve,20));
+                    if(!sshForm.querySelector('[role="alert"]')?.textContent.includes('absolute remote directory'))throw new Error('SSH setup did not validate the remote directory');
+                    sshForm.dispatchEvent(new Event('cancel',{cancelable:true}));
+                    for(let i=0;i<100&&sshSetup();i++)await new Promise(resolve=>setTimeout(resolve,20));
+                    if(sshSetup())throw new Error('SSH setup did not close without connecting');
                     [...document.querySelectorAll('button')].find(button=>button.textContent==='Fetch models').click();
                     const fetched=()=>document.querySelector('[aria-label="Fetched models"]');
                     for(let i=0;i<100&&!fetched()?.querySelector('option[value="fixture-alternate"]');i++)await new Promise(resolve=>setTimeout(resolve,20));
@@ -898,7 +912,7 @@ fn main() {
             let script=script.replace("__LIFECYCLE__",if std::env::args().any(|arg|arg=="--rust-lifecycle"){"true"}else{"false"});
             if let Err(error) = webview.eval(&script) { eprintln!("Native smoke injection failed: {error}"); }
         })
-        .invoke_handler(tauri::generate_handler![bootstrap, select_workspace, set_preference, read_directory, read_file, write_file, list_chats, create_chat, chat_page, append_message, rename_chat, window_action, health_complete, health_failure, runtime_providers, runtime_save_provider, runtime_models, runtime_probe, runtime_autoroute, runtime_cancel_probe, mcp_connections, mcp_save, mcp_connect, mcp_disconnect, mcp_cancel, comfy_state, comfy_settings, comfy_connect, comfy_workflow, comfy_generate, comfy_cancel, comfy_disconnect, comfy_output, companion_settings, companion_publish, companion_state, companion_action, companion_submit, companion_subscribe, native_update_status, native_update_install, native_update_recover, terminal_open, terminal_write, terminal_resize, terminal_close, agent_start, agent_cancel, agent_steer, agent_approve, agent_records, agent_chat_history, terminal_list, runtime_active, legacy_task_list, legacy_task_get, agent_context_catalog, agent_context_defaults, agent_distill_skill, agent_skill_save, agent_skill_delete, cli_auth_start, cli_auth_state, cli_auth_submit, cli_auth_cancel, cli_auth_open, ide_settings, ide_setting_write, ide_tree, ide_workspace_name, ide_workspace_remove, ide_chat_delete, memory_list, memory_save, memory_delete, forge_connections, forge_save, forge_status, forge_disconnect, forge_read, forge_auth_start, forge_auth_state, forge_auth_cancel, forge_auth_open, forge_open_new_issue, forge_create_request, repository_inspect, repository_clone, repository_clone_cancel, repository_open, repository_source, repository_clone_ssh, repository_rebase_list, repository_rebase_preview, repository_rebase_execute, issue_task_list, issue_task_get, issue_task_create, issue_task_resume, issue_task_cancel, issue_task_approve, issue_task_review, issue_task_diff, issue_task_operation])
+        .invoke_handler(tauri::generate_handler![bootstrap, select_workspace, set_preference, read_directory, read_file, write_file, list_chats, create_chat, chat_page, append_message, rename_chat, window_action, health_complete, health_failure, runtime_providers, runtime_save_provider, runtime_models, runtime_probe, runtime_autoroute, runtime_cancel_probe, mcp_connections, mcp_save, mcp_connect, mcp_disconnect, mcp_cancel, comfy_state, comfy_settings, comfy_connect, comfy_workflow, comfy_generate, comfy_cancel, comfy_disconnect, comfy_output, companion_settings, companion_publish, companion_state, companion_action, companion_submit, companion_subscribe, native_update_status, native_update_install, native_update_recover, ssh_config_hosts, terminal_open, terminal_write, terminal_resize, terminal_close, agent_start, agent_cancel, agent_steer, agent_approve, agent_records, agent_chat_history, terminal_list, runtime_active, legacy_task_list, legacy_task_get, agent_context_catalog, agent_context_defaults, agent_distill_skill, agent_skill_save, agent_skill_delete, cli_auth_start, cli_auth_state, cli_auth_submit, cli_auth_cancel, cli_auth_open, ide_settings, ide_setting_write, ide_tree, ide_workspace_name, ide_workspace_remove, ide_chat_delete, memory_list, memory_save, memory_delete, forge_connections, forge_save, forge_status, forge_disconnect, forge_read, forge_auth_start, forge_auth_state, forge_auth_cancel, forge_auth_open, forge_open_new_issue, forge_create_request, repository_inspect, repository_clone, repository_clone_cancel, repository_open, repository_source, repository_clone_ssh, repository_rebase_list, repository_rebase_preview, repository_rebase_execute, issue_task_list, issue_task_get, issue_task_create, issue_task_resume, issue_task_cancel, issue_task_approve, issue_task_review, issue_task_diff, issue_task_operation])
         .build(tauri::generate_context!())
         .expect("CloudCode Rust preview failed to start")
         .run(|app, event| { if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) { if let Some(state) = app.try_state::<NativeRuntime>() { if let Ok(runtime) = state.inner() { runtime.shutdown(); } } } });

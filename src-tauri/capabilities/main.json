@@ -47,6 +47,7 @@
     "allow-native-update-status",
     "allow-native-update-install",
     "allow-native-update-recover",
+    "allow-ssh-config-hosts",
     "allow-terminal-open",
     "allow-terminal-write",
     "allow-terminal-resize",

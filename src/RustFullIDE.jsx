@@ -32,7 +32,7 @@ export default function RustFullIDE({ IDE, flush }) {
     windowAction,
     source: props => <Suspense fallback={<p>Loading Source Control…</p>}><NativeSourceControl {...props}/></Suspense>,
     repositories: props => <Suspense fallback={<p>Loading repositories…</p>}><NativeRepositories {...props} /></Suspense>,
-    assistant: props => <div className="flex-1 min-h-0 overflow-auto p-3"><Suspense fallback={<p>Loading native providers…</p>}><NativeRuntimePanel key={props.workspaceId} workspaceId={props.workspaceId} workspaceName={props.workspaceName} theme={props.theme} chatId={props.chatId} terminalHost={terminalHost} repositoryDraft={props.repositoryDraft} onDraftConsumed={props.onDraftConsumed} /></Suspense></div>,
+    assistant: props => <div className="flex-1 min-h-0 overflow-auto p-3"><Suspense fallback={<p>Loading native providers…</p>}><NativeRuntimePanel key={props.workspaceId} workspaceId={props.workspaceId} workspaceName={props.workspaceName} theme={props.theme} chatId={props.chatId} openSshSetup={props.openSshSetup} onSshSetupOpened={props.onSshSetupOpened} terminalHost={terminalHost} repositoryDraft={props.repositoryDraft} onDraftConsumed={props.onDraftConsumed} /></Suspense></div>,
     terminal: () => <div data-native-terminal-slot className="cc-native-controls flex-1 min-h-0 overflow-auto p-2 space-y-2 text-xs"><p className="text-neutral-400">Native terminal · Open a terminal tab from the AI Assistant controls.</p></div>,
     settings: workspaceId => { setShowMemory(false); setShowGit(false); setSettings(workspaceId); }
   }), [terminalHost, windowAction]);

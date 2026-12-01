@@ -130,6 +130,7 @@ export default function CloudCodeIDE({ native = null } = {}) {
     catch { return 'chat'; }
   });
   const [chatTerminalOpen, setChatTerminalOpen] = useState(Boolean(native));
+  const [sshSetupWorkspace, setSshSetupWorkspace] = useState(null);
   const changeWorkspaceView = value => {
     setWorkspaceView(value);
     if (value === 'source') {
@@ -364,7 +365,7 @@ export default function CloudCodeIDE({ native = null } = {}) {
     }
   };
   const refreshHosts = async () => {
-    if (native) { setConnections(globalThis.cloudCodeDesktop?.importedHosts?.() || []); setCompanionState('native'); setHostStatus('Use the native terminal connection controls to select an SSH alias and remote directory.'); return; }
+    if (native) { setConnections(globalThis.cloudCodeDesktop?.importedHosts?.() || []); setCompanionState('native'); setHostStatus('Open a saved SSH workspace or add a connection.'); return; }
     setCompanionState('checking');
     try {
       const data = await companion('hosts');
@@ -1241,6 +1242,10 @@ export default function CloudCodeIDE({ native = null } = {}) {
             {isConnectionsExpanded && (
               <div className="space-y-1 pb-2">
                 <div className="px-4 py-2 text-xs text-gray-400" role="status">{hostStatus}</div>
+                {native && <button type="button" className="cc-btn cc-btn-secondary mx-4 mb-2" onClick={() => {
+                  changeWorkspaceView('chat'); setChatTerminalOpen(true); setPanelVisible('terminal', true);
+                  setSshSetupWorkspace(activeWorkspaceId);
+                }}>Add SSH connection…</button>}
                 <div className="host-tools">
                   <label><Search /><input aria-label="Search SSH hosts" value={hostQuery} onChange={event => setHostQuery(event.target.value)} placeholder="Search hosts" /></label>
                   <button className="text-blue-300" onClick={refreshHosts} disabled={companionState === 'checking'}><RefreshCw />{companionState === 'offline' ? 'Retry' : 'Refresh'}</button>
@@ -1250,7 +1255,7 @@ export default function CloudCodeIDE({ native = null } = {}) {
                     <div role="button" tabIndex={0} onKeyDown={e => { if (e.key === "Enter") setActiveConnectionId(conn.id); }} onClick={() => setActiveConnectionId(conn.id)}
                       className={`px-6 py-1.5 flex items-center space-x-2 text-sm cursor-pointer hover:bg-gray-700 transition-colors ${activeConnectionId === conn.id ? 'bg-blue-900/40 text-blue-300 border-l-2 border-blue-400' : 'text-gray-400 border-l-2 border-transparent'}`}>
                       <Server className="w-4 h-4" />
-                      <span className="truncate">{conn.name}{!conn.enabled ? ' (locked)' : ''}</span>
+                      <span className="truncate">{conn.name}{!native && !conn.enabled ? ' (locked)' : ''}</span>
                       {connectedHosts.includes(conn.id) && <span className="ssh-connected-dot" title="Connection kept open">Connected</span>}
                     </div>
                     {activeConnectionId === conn.id && conn.enabled && <div className="ssh-host-actions">
@@ -1443,7 +1448,7 @@ export default function CloudCodeIDE({ native = null } = {}) {
           {panelControls('assistant', 'AI Assistant')}
         </div>
 
-        {native ? native.assistant({ theme, workspaceId: activeWorkspaceId, workspaceName: activeWorkspace.name, chatId: activeChatId, repositoryDraft: repositoryChatDraft?.workspaceId === activeWorkspaceId && repositoryChatDraft?.chatId === activeChatId ? repositoryChatDraft : undefined, onDraftConsumed: () => setRepositoryChatDraft(null) }) : <Suspense fallback={<p role="status">Loading chat…</p>}><OllamaPanel key={`${activeWorkspaceId}:${activeChatId}`} workspaceId={activeWorkspaceId} workspaceName={activeWorkspace.name} chatId={activeChatId} onModelSelection={setTaskModel}
+        {native ? native.assistant({ theme, openSshSetup: sshSetupWorkspace === activeWorkspaceId, onSshSetupOpened: () => setSshSetupWorkspace(null), workspaceId: activeWorkspaceId, workspaceName: activeWorkspace.name, chatId: activeChatId, repositoryDraft: repositoryChatDraft?.workspaceId === activeWorkspaceId && repositoryChatDraft?.chatId === activeChatId ? repositoryChatDraft : undefined, onDraftConsumed: () => setRepositoryChatDraft(null) }) : <Suspense fallback={<p role="status">Loading chat…</p>}><OllamaPanel key={`${activeWorkspaceId}:${activeChatId}`} workspaceId={activeWorkspaceId} workspaceName={activeWorkspace.name} chatId={activeChatId} onModelSelection={setTaskModel}
           chatTitle={workspaceChats.find(chat => chat.id === activeChatId)?.title || 'New chat'} editingTitle={editingChat === `header:${activeChatId}`} onEditTitle={() => setEditingChat(`header:${activeChatId}`)} onCancelTitle={() => setEditingChat(null)} onRenameTitle={title => renameChat(workspaceChats.find(chat => chat.id === activeChatId), title)}
           fileName={files.find(file => file.id === activeFileId)?.name} editorContent={editorContent}
           terminalContext={terminalContext}
