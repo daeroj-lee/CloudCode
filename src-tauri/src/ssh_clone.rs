@@ -14,6 +14,55 @@ use std::{
     time::Duration,
 };
 pub(crate) static RECORDS: Mutex<()> = Mutex::new(());
+
+fn read_bindings(file: &std::path::Path) -> execution::Result<serde_json::Map<String, Value>> {
+    match std::fs::read(file) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|_| "Invalid remote workspace metadata; original data preserved.".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Map::new()),
+        Err(_) => Err("Cannot read remote workspace metadata.".into()),
+    }
+}
+
+fn encode_bindings(entries: &serde_json::Map<String, Value>) -> execution::Result<Vec<u8>> {
+    serde_json::to_vec(entries).map_err(|_| "Cannot encode remote workspace metadata.".into())
+}
+
+fn persist_bindings(file: &std::path::Path, bytes: &[u8]) -> execution::Result<()> {
+    let temporary = file.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let result = std::fs::write(&temporary, bytes).and_then(|_| std::fs::rename(&temporary, file));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+        return Err("Cannot persist remote workspace metadata.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn open_folder(
+    store: &Store,
+    name: &str,
+    alias: String,
+    root: String,
+) -> execution::Result<Workspace> {
+    let target = Target::Ssh {
+        alias: alias.clone(),
+        root: root.clone(),
+        forwards: vec![],
+    };
+    let checked = crate::remote_ide::call(&target, "check", "", None, None)
+        .map_err(|error| format!("Could not open the remote folder on {alias}: {error}"))?;
+    if let Some(error) = checked["error"].as_str() {
+        return Err(format!("{error} on {alias}: {root}"));
+    }
+    if checked["ok"] != true {
+        return Err(format!("Could not verify the remote folder on {alias}."));
+    }
+    register_workspace(
+        store,
+        json!({"host":alias,"path":root,"remoteFolder":true}),
+        Some(name),
+    )
+}
 pub fn clone(
     store: &Store,
     profile: &Connection,
@@ -61,40 +110,66 @@ pub fn clone(
     if cancel.load(Ordering::SeqCst) {
         return Err("Clone cancelled; remote files were preserved.".into());
     }
+    let binding = json!({"host":alias,"path":path,"remoteClone":true,"connectionId":profile.id,"forgeHost":profile.host,"provider":profile.provider,"repository":input.repository,"branch":input.branch});
+    register_workspace(store, binding, None)
+}
+
+pub(crate) fn register_workspace(
+    store: &Store,
+    binding: Value,
+    name: Option<&str>,
+) -> crate::execution::Result<Workspace> {
     let _guard = RECORDS
         .lock()
         .map_err(|_| "Remote workspace metadata is busy.")?;
+    let file = store.root().join("remote-workspaces.json");
+    let mut entries = read_bindings(&file)?;
     let directory = store
         .root()
         .join("remote-repositories")
         .join(Uuid::new_v4().to_string());
     std::fs::create_dir_all(&directory)
-        .map_err(|_| "Clone succeeded remotely but metadata could not be saved.")?;
+        .map_err(|_| "Cannot create local workspace metadata directory.")?;
     let workspace = store.add_workspace(directory)?;
-    let binding = json!({"host":alias,"path":path,"remoteClone":true,"connectionId":profile.id,"forgeHost":profile.host,"provider":profile.provider,"repository":input.repository,"branch":input.branch});
+    let result = (|| {
+        let workspace = match name {
+            Some(name) => store.rename_workspace(workspace.id, name)?,
+            None => workspace.clone(),
+        };
+        entries.insert(workspace.id.to_string(), binding);
+        persist_bindings(&file, &encode_bindings(&entries)?)?;
+        Ok(workspace)
+    })();
+    if result.is_err() {
+        let _ = store.remove_workspace(workspace.id);
+    }
+    result
+}
+
+pub(crate) fn remove_workspace(store: &Store, workspace: Uuid) -> execution::Result<()> {
+    let _guard = RECORDS
+        .lock()
+        .map_err(|_| "Remote workspace metadata is busy.")?;
+    let workspaces = store.snapshot()?.workspaces;
+    let exists = workspaces.iter().any(|entry| entry.id == workspace);
+    if exists && workspaces.len() == 1 {
+        return Err("Open another workspace before removing the last one.".into());
+    }
     let file = store.root().join("remote-workspaces.json");
-    let mut map: Value = if file.exists() {
-        serde_json::from_slice(
-            &std::fs::read(&file).map_err(|_| "Cannot read remote workspace metadata.")?,
-        )
-        .map_err(|_| "Invalid remote workspace metadata; original data preserved.")?
+    let mut entries = read_bindings(&file)?;
+    let staged = if entries.remove(&workspace.to_string()).is_some() {
+        Some(encode_bindings(&entries)?)
     } else {
-        json!({})
+        None
     };
-    map.as_object_mut()
-        .ok_or("Invalid remote workspace metadata.")?
-        .insert(workspace.id.to_string(), binding);
-    let temp = store
-        .root()
-        .join(format!("remote-workspaces-{}.tmp", Uuid::new_v4()));
-    std::fs::write(
-        &temp,
-        serde_json::to_vec(&map).map_err(|_| "Invalid remote workspace metadata.")?,
-    )
-    .map_err(|_| "Cannot persist remote workspace metadata.")?;
-    std::fs::rename(temp, file)
-        .map_err(|_| "Remote clone exists but metadata could not be committed.")?;
-    Ok(workspace)
+    if exists {
+        store.remove_workspace(workspace)?;
+    }
+    if let Some(bytes) = staged {
+        persist_bindings(&file, &bytes)
+            .map_err(|_| "Could not clear the saved SSH binding. Retry removal.")?;
+    }
+    Ok(())
 }
 
 pub struct Monitor(pub Arc<AtomicBool>);
@@ -107,6 +182,54 @@ impl Drop for Monitor {
 #[cfg(test)]
 mod live_tests {
     use super::*;
+    #[test]
+    #[ignore = "Uses an explicitly supplied disposable SSH folder and an isolated CloudCode profile"]
+    fn ssh_workspace_remove_preserves_live_folder() {
+        let alias = std::env::var("CLOUDCODE_TEST_SSH_ALIAS").unwrap();
+        let root = std::env::var("CLOUDCODE_TEST_SSH_WORKSPACE").unwrap();
+        assert!(
+            root.starts_with("/private/tmp/cc-ssh-remove-")
+                || root.starts_with("/tmp/cc-ssh-remove-")
+        );
+        let temporary = tempfile::tempdir().unwrap();
+        let store = Store::open(temporary.path().join("profile")).unwrap();
+        store.add_workspace(temporary.path().to_owned()).unwrap();
+        let missing = open_folder(
+            &store,
+            "Missing path",
+            alias.clone(),
+            format!("{root}/absent"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            missing,
+            format!("Remote folder does not exist on {alias}: {root}/absent")
+        );
+        let workspace = open_folder(
+            &store,
+            "Disposable SSH removal",
+            alias.clone(),
+            root.clone(),
+        )
+        .unwrap();
+        let target = crate::remote_ide::target(&store, workspace.id)
+            .unwrap()
+            .unwrap();
+        let before = crate::remote_ide::call(&target, "read", "marker.txt", None, None).unwrap();
+        remove_workspace(&store, workspace.id).unwrap();
+        remove_workspace(&store, workspace.id).unwrap();
+        let reopened = Store::open(store.root().to_owned()).unwrap();
+        assert_eq!(reopened.snapshot().unwrap().workspaces.len(), 1);
+        assert!(crate::legacy::bindings(&reopened)
+            .unwrap()
+            .get(workspace.id.to_string())
+            .is_none());
+        assert_eq!(
+            crate::remote_ide::call(&target, "read", "marker.txt", None, None).unwrap(),
+            before
+        );
+    }
+
     #[test]
     #[ignore = "Creates and removes a disposable clone on the explicitly selected trusted SSH host"]
     fn native_ssh_clone_registers_remote_workspace() {

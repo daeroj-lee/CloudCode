@@ -148,6 +148,10 @@ impl Timeline {
                 self.close("done");
                 self.push("thinking", "Choosing the next action", "running");
             }
+            "harness-continue" => {
+                self.close("done");
+                self.push("note", "Continuing unfinished work", "done");
+            }
             "approval" => {
                 self.close("done");
                 self.push("note", "Waiting for your approval", "running");
@@ -185,7 +189,10 @@ impl Timeline {
                     self.close("done");
                     self.push(
                         "tool",
-                        event["tool"].as_str().unwrap_or("Tool result"),
+                        event["label"]
+                            .as_str()
+                            .or(event["tool"].as_str())
+                            .unwrap_or("Tool result"),
                         status,
                     );
                     self.value.steps.last_mut().unwrap().result = result;

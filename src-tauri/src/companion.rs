@@ -105,6 +105,20 @@ impl Context {
         Ok(())
     }
 }
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApprovalReview {
+    pub workspace_id: Uuid,
+    pub chat_id: Option<Uuid>,
+    pub run_id: Uuid,
+    pub approval_id: Uuid,
+    pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_target: Option<String>,
+}
+
 pub struct Service {
     path: PathBuf,
     settings: Mutex<Settings>,
@@ -278,6 +292,14 @@ impl Service {
             }
         }
     }
+    pub fn publish_approval_review(&self, review: Option<ApprovalReview>) {
+        if let Ok(subscriber) = self.subscriber.lock() {
+            if let Some(channel) = subscriber.as_ref() {
+                let _ = channel.send(json!({"kind":"approval-review","review":review}));
+            }
+        }
+    }
+
     pub fn broadcast(&self, app: &tauri::AppHandle) -> Result<()> {
         let mut subscriber = self
             .subscriber
@@ -315,7 +337,7 @@ impl Service {
                 "companion",
                 tauri::WebviewUrl::App("index.rust.html?pet=1".into()),
             )
-            .title("CloudCode companion")
+            .title("")
             .inner_size(180.0, 210.0)
             .decorations(false)
             .transparent(true)

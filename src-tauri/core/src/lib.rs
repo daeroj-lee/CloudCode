@@ -317,7 +317,17 @@ impl Store {
     }
 
     pub fn directory(&self, workspace: Uuid, relative: &str) -> Result<DirectoryPage> {
+        self.directory_checked(workspace, relative, |_| Ok(()))
+    }
+
+    pub fn directory_checked(
+        &self,
+        workspace: Uuid,
+        relative: &str,
+        check: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<DirectoryPage> {
         let directory = self.resolve(workspace, relative, false)?;
+        check(&directory)?;
         let root = self
             .workspace(workspace)?
             .root
@@ -359,7 +369,18 @@ impl Store {
     }
 
     pub fn read_file(&self, workspace: Uuid, relative: &str) -> Result<FileContent> {
-        let bytes = read_bounded(&self.resolve(workspace, relative, false)?, MAX_FILE_BYTES)?;
+        self.read_file_checked(workspace, relative, |_| Ok(()))
+    }
+
+    pub fn read_file_checked(
+        &self,
+        workspace: Uuid,
+        relative: &str,
+        check: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<FileContent> {
+        let resolved = self.resolve(workspace, relative, false)?;
+        check(&resolved)?;
+        let bytes = read_bounded(&resolved, MAX_FILE_BYTES)?;
         let fingerprint = fingerprint(&bytes);
         let content =
             String::from_utf8(bytes).map_err(|_| "This file is not UTF-8 text.".to_string())?;

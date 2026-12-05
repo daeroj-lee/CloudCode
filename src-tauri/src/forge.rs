@@ -414,7 +414,7 @@ mod live_import {
     }
 }
 
-fn read_route(
+pub(crate) fn read_route(
     c: &Connection,
     kind: &str,
     repository: &str,
@@ -1020,6 +1020,33 @@ mod live_checks {
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NewIssue {
+    pub repository: String,
+    pub title: String,
+    pub body: String,
+}
+
+pub fn validate_draft_text(title: &str, body: &str) -> Result<()> {
+    if title.trim().is_empty()
+        || title.len() > 500
+        || title.chars().any(char::is_control)
+        || body.len() > 48000
+        || body.contains('\0')
+    {
+        return Err("Enter a title up to 500 bytes and description up to 48 KiB.".into());
+    }
+    Ok(())
+}
+
+impl NewIssue {
+    pub fn validate(&self, c: &Connection) -> Result<()> {
+        read_route(c, "repository", &self.repository, 0, 1)?;
+        validate_draft_text(&self.title, &self.body)
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NewRequest {
     pub repository: String,
     pub title: String,
@@ -1031,13 +1058,7 @@ pub struct NewRequest {
 impl NewRequest {
     pub fn validate(&self, c: &Connection) -> Result<()> {
         read_route(c, "repository", &self.repository, 0, 1)?;
-        if self.title.trim().is_empty()
-            || self.title.len() > 500
-            || self.title.chars().any(char::is_control)
-            || self.body.len() > 48000
-        {
-            return Err("Enter a title up to 500 bytes and description up to 48 KiB.".into());
-        }
+        validate_draft_text(&self.title, &self.body)?;
         let branch = regex::Regex::new(r"^[A-Za-z0-9_][A-Za-z0-9_./-]{0,199}$").unwrap();
         for value in [&self.source, &self.target] {
             if !branch.is_match(value)
@@ -1070,6 +1091,42 @@ impl Forge {
         expected: Connection,
         input: NewRequest,
     ) -> Result<Value> {
+        input.validate(&expected)?;
+        let collection = if expected.provider == "github" {
+            "pulls"
+        } else {
+            "merge_requests"
+        };
+        let payload = input.payload(&expected);
+        self.create_item(id, expected, &input.repository, collection, "pull", payload)
+            .await
+    }
+
+    pub async fn create_issue(
+        &self,
+        id: Uuid,
+        expected: Connection,
+        input: NewIssue,
+    ) -> Result<Value> {
+        input.validate(&expected)?;
+        let payload = if expected.provider == "github" {
+            serde_json::json!({"title":input.title,"body":input.body})
+        } else {
+            serde_json::json!({"title":input.title,"description":input.body})
+        };
+        self.create_item(id, expected, &input.repository, "issues", "issue", payload)
+            .await
+    }
+
+    async fn create_item(
+        &self,
+        id: Uuid,
+        expected: Connection,
+        repository: &str,
+        collection: &str,
+        kind: &str,
+        payload: Value,
+    ) -> Result<Value> {
         let c = self.connection(id)?;
         if c.host != expected.host
             || c.provider != expected.provider
@@ -1078,32 +1135,25 @@ impl Forge {
         {
             return Err("Connection changed; review and approve again.".into());
         }
-        input.validate(&c)?;
         let token = self
             .credential(id)?
             .get_password()
             .map_err(|_| "This profile needs sign-in; no other account was used.")?;
-        let base = read_route(&c, "repository", &input.repository, 0, 1)?;
-        let route = format!(
-            "{}{base}/{}",
-            c.api(),
-            if c.provider == "github" {
-                "pulls"
-            } else {
-                "merge_requests"
-            }
-        );
+        let base = read_route(&c, "repository", repository, 0, 1)?;
+        let route = format!("{}{base}/{collection}", c.api());
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|_| "Cannot create Git provider client.")?;
-        let mut response=client.post(route).bearer_auth(token).header("User-Agent","CloudCode-Rust").json(&input.payload(&c)).send().await.map_err(|_|"Request outcome is uncertain. Refresh requests before retrying to avoid duplicates.")?;
+        let mut response=client.post(route).bearer_auth(token).header("User-Agent","CloudCode-Rust").json(&payload).send().await.map_err(|_|"Request outcome is uncertain. Refresh requests before retrying to avoid duplicates.")?;
         if !response.status().is_success() {
             return Err(match response.status().as_u16() {
                 401 => "This profile needs sign-in.",
                 403 => "This profile lacks permission or requires company SSO authorization.",
+                404 if kind == "issue" => "Repository issues are unavailable to this profile.",
                 404 => "Repository or source branch is inaccessible to this profile.",
+                409 | 422 if kind == "issue" => "The provider rejected this issue. Check its title and repository issue settings.",
                 409 | 422 => {
                     "Check branch names and existing requests; the provider rejected this request."
                 }
@@ -1125,7 +1175,7 @@ impl Forge {
         }
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|_| "Request may have been created; refresh the list to confirm.")?;
-        Ok(public_result(&c, "pull", &value, 1))
+        Ok(public_result(&c, kind, &value, 1))
     }
 }
 #[cfg(test)]

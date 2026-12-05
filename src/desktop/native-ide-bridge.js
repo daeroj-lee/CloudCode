@@ -43,7 +43,7 @@ export async function prepareNativeIDE() {
   const fingerprints = new Map();
   const cacheChats = async workspaceId => { const chats = await metadata(workspaceId); settings.set(`cloudcode-chats-${workspaceId}`, JSON.stringify(chats)); return chats; };
   globalThis.cloudCodeStorage = storage;
-  globalThis.cloudCodeDesktop = Object.freeze({
+  const bridge = {
     isNative: true,
     registerRepositoryWorkspace: async workspace => {
       const refreshed = await rustDesktop.bootstrap(); importedSSH = refreshed.importedSsh || {};
@@ -53,6 +53,7 @@ export async function prepareNativeIDE() {
       await cacheChats(workspace.id);
       return workspaceView(authoritative);
     },
+    createSshWorkspace: async (name, alias, root) => bridge.registerRepositoryWorkspace(await invoke('ssh_workspace_create', { name, alias, root })),
     remoteWorkspace: workspaceId => importedSSH[workspaceId] || null,
     importedHosts: () => [...new Set(Object.values(importedSSH).map(value => value.host))].filter(Boolean).map(host => ({ id: host, name: host, enabled: false })),
     isWindowVisible: () => !document.hidden,
@@ -72,12 +73,14 @@ export async function prepareNativeIDE() {
     },
     renameWorkspace: async (workspaceId, name) => workspaceView(await invoke('ide_workspace_name', { workspaceId, name })),
     deleteWorkspace: async workspaceId => {
-      if ((await rustDesktop.bootstrap()).profile.workspaces.length <= 1) throw new Error('Open another workspace before removing the last one. Project files are never deleted by this action.');
-      await invoke('ide_workspace_remove', { workspaceId });
+      const removed = await invoke('ide_workspace_remove', { workspaceId });
+      if (removed) delete importedSSH[workspaceId];
+      return removed;
     },
     listWorkspaceFiles: workspaceId => invoke('ide_tree', { workspaceId }),
     readWorkspaceFile: async (workspaceId, relativePath) => { const file = await rustDesktop.readFile(workspaceId, relativePath); fingerprints.set(`${workspaceId}:${relativePath}`, file.fingerprint); return file; },
     writeWorkspaceFile: async (workspaceId, relativePath, content) => { const identity = `${workspaceId}:${relativePath}`; const file = await rustDesktop.writeFile(workspaceId, relativePath, content, fingerprints.get(identity) || 'missing'); fingerprints.set(identity, file.fingerprint); return file; }
-  });
+  };
+  globalThis.cloudCodeDesktop = Object.freeze(bridge);
   return { boot, flush: storage.flush };
 }

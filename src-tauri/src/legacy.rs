@@ -48,7 +48,7 @@ pub fn guard(store: &Store, workspace: Uuid, target: &Target) -> Result<()> {
         let host = binding["host"]
             .as_str()
             .ok_or("Imported SSH host metadata is invalid.")?;
-        if binding["remoteClone"] == true
+        if (binding["remoteClone"] == true || binding["remoteFolder"] == true)
             && !matches!(target,Target::Ssh{alias,root,..} if alias==host && Some(root.as_str())==binding["path"].as_str())
         {
             return Err("This cloned workspace is bound to its exact SSH host and repository path. Reconnect that target; local execution is blocked.".into());

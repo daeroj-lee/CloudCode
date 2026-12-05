@@ -9,6 +9,7 @@ type Props = {
   initial: SshTarget | null;
   close: () => void;
   connect: (target: SshTarget, remember: boolean) => Promise<void>;
+  createWorkspace?: (target: SshTarget) => void;
 };
 
 const validHost = (value: string) => /^(?!-)[a-zA-Z0-9._-]+(?:@[a-zA-Z0-9._-]+)?$/.test(value);
@@ -27,7 +28,7 @@ export function readSshPreference(workspace: string): SshTarget | null {
   return null;
 }
 
-export default function NativeSshSetup({ binding, initial, close, connect }: Props) {
+export default function NativeSshSetup({ binding, initial, close, connect, createWorkspace }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [hosts, setHosts] = useState<string[]>([]);
   const [error, setError] = useState('');
@@ -127,6 +128,7 @@ export default function NativeSshSetup({ binding, initial, close, connect }: Pro
       </div>
       <div className="workspace-dialog-actions">
         <button type="button" disabled={busy} onClick={close}>Cancel</button>
+        {createWorkspace && <button type="button" disabled={busy || !validHost(alias.trim()) || !validRoot(root)} onClick={() => createWorkspace({ kind: 'ssh', alias: alias.trim(), root, forwards })}>Create new workspace</button>}
         <button type="submit" disabled={busy}>{busy ? 'Opening terminal…' : 'Review and connect'}</button>
       </div>
     </form>

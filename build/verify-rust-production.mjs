@@ -78,10 +78,10 @@ try{
    } catch (error) {
      const log = await readFile('release/production-' + name + '.log', 'utf8');
      const runTime = evidence.at(-1)?.durationMs ?? 0;
-     const interrupted = runTime > 510000 && log.includes('Measured native hidden')
-       && !log.includes('Measured native expiry') && log.includes('No report (generation');
+     const hiddenWindowTimeout = runTime > 510000 && log.includes('Measured native hidden')
+       && log.includes('No report (generation');
      const unstableBaseline = group === 'installed' && log.includes('Error: No visible history row');
-     if (!interrupted && !unstableBaseline) throw error;
+     if (!hiddenWindowTimeout && !unstableBaseline) throw error;
      await run(name + '-retry', process.execPath, args, env);
    }
  }

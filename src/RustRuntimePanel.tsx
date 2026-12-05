@@ -17,15 +17,22 @@ import NativeRecoveredTasks from './NativeRecoveredTasks';
 import AtMentionMenu, { type MentionItem } from "./AtMentionMenu";
 import { activeAtMention, applyAtMention } from "./at-mentions.js";
 import ModelPicker from './ModelPicker';
+import NativeAttachmentMenu from './NativeAttachmentMenu';
+import UnityModePicker, { isUnityProvider, modeForProvider, unityRoute, useAiModeDefault, type ModeChoice } from './UnityModePicker';
 
 import type { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 
-import { nativeRuntime as api, type NativeProvider, type NativeTarget, type NativeSession, type NativeRunSummary, type NativeEvent, type NativeActivity, type NativeSkillDraft, type AgentContextSelection } from './desktop/native-runtime';
+import { nativeRuntime as api, type NativeProvider, type NativeTarget, type NativeSession, type NativeRunSummary, type NativeEvent, type NativeActivity, type NativeSkillDraft, type AgentContextSelection, type ApprovalReview } from './desktop/native-runtime';
 
 const blank = (): NativeProvider => ({ id: crypto.randomUUID(), name: 'Local Ollama', kind: 'ollama', baseUrl: 'http://127.0.0.1:11434', model: '' });
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+const readApprovalKey = 'cloudcode-auto-approve-workspace-reads';
+const workspaceApprovalKey = 'cloudcode-auto-approve-all-workspace-actions';
+const appPreferences = (globalThis as typeof globalThis & {
+  cloudCodeStorage?: { getItem: (key: string) => string | null; setItem: (key: string, value: string) => Promise<void> };
+});
 
 function ApprovalCountdown({ expiresAt }: { expiresAt: number }) {
   const [now, setNow] = useState(() => Date.now());
@@ -67,13 +74,45 @@ const terminalPalette = (element: HTMLElement) => {
 
 const label = (target: NativeTarget) => target.kind === 'local' ? 'Local PowerShell' : `SSH: ${target.alias} · ${target.root}`;
 
-export default function RustRuntimePanel({ workspaceId, workspaceName, theme, chatId, terminalHost, repositoryDraft, onDraftConsumed, openSshSetup, onSshSetupOpened }: { workspaceId: string; workspaceName?: string; theme?: 'current' | 'dark' | 'light'; chatId?: string; terminalHost?: HTMLElement | null; repositoryDraft?: {text:string}; onDraftConsumed?: () => void; openSshSetup?: boolean; onSshSetupOpened?: () => void }) {
+export default function RustRuntimePanel({ workspaceId, workspaceName, theme, chatId, terminalHost, repositoryDraft, onDraftConsumed, openSshSetup, onSshSetupOpened, onCreateSshWorkspace, localWorkspaces = [], onUseLocalWorkspace, approvalReview }: { workspaceId: string; workspaceName?: string; theme?: 'current' | 'dark' | 'light'; chatId?: string; terminalHost?: HTMLElement | null; repositoryDraft?: {text:string; providerId?:string}; onDraftConsumed?: () => void; openSshSetup?: boolean; onSshSetupOpened?: () => void; onCreateSshWorkspace?: (target: SshTarget) => void; localWorkspaces?: {id:string; name:string}[]; onUseLocalWorkspace?: (id:string, text:string, providerId:string) => Promise<void>; approvalReview?: ApprovalReview }) {
 
   const [otherChatActive, setOtherChatActive] = useState(false);
   const [agentContext,setAgentContext]=useState<AgentContextSelection|null>(null);
+  const [composerMenu, setComposerMenu] = useState<'model' | 'agent' | 'skills' | 'plan' | 'more' | null>(null);
+  const composerRef = useRef<HTMLDivElement>(null);
+  const menuTrigger = useRef<HTMLButtonElement | null>(null);
+  const providerPanel = useRef<HTMLElement>(null);
+  const [attachmentChips, setAttachmentChips] = useState<HTMLDivElement | null>(null);
+  const toggleComposerMenu = (menu: NonNullable<typeof composerMenu>, button: HTMLButtonElement) => {
+    menuTrigger.current = button;
+    setComposerMenu(current => current === menu ? null : menu);
+  };
+  const configureFromComposer = () => {
+    setComposerMenu(null);
+    setConfigOpen(true);
+    providerPanel.current?.scrollIntoView({ block: 'start' });
+  };
+  useEffect(() => {
+    if (!composerMenu) return;
+    const dismiss = (event: PointerEvent) => {
+      if (event.target instanceof Element && !composerRef.current?.contains(event.target)
+        && !event.target.closest('.model-picker-menu')) setComposerMenu(null);
+    };
+    document.addEventListener('pointerdown', dismiss);
+    return () => document.removeEventListener('pointerdown', dismiss);
+  }, [composerMenu]);
+  useEffect(() => { setComposerMenu(null); }, [workspaceId, chatId]);
+  useEffect(() => {
+    const show = () => setComposerMenu('agent');
+    window.addEventListener('cloudcode-open-agent-settings', show);
+    return () => window.removeEventListener('cloudcode-open-agent-settings', show);
+  }, []);
+  useEffect(() => {
+    if (composerMenu) composerRef.current?.querySelector<HTMLElement>('.native-composer-options')?.focus();
+  }, [composerMenu]);
   const [configOpen, setConfigOpen] = useState(true);
   useEffect(() => {
-    const openSettings = () => setConfigOpen(true);
+    const openSettings = () => { setConfigOpen(true); providerPanel.current?.scrollIntoView({ block: 'start' }); };
     window.addEventListener('cloudcode-open-model-settings', openSettings);
     return () => window.removeEventListener('cloudcode-open-model-settings', openSettings);
   }, []);
@@ -83,16 +122,33 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
   const closeAuth = useCallback(() => setAuthOpen(false), []);
 
   const [profiles, setProfiles] = useState<NativeProvider[]>([]), [profile, setProfile] = useState<NativeProvider>(blank), [key, setKey] = useState('');
+  const [mode, setMode] = useState<ModeChoice>('default');
+  const appMode = useAiModeDefault();
 
   const [models, setModels] = useState<string[]>([]), [ready, setReady] = useState(false), [notice, setNotice] = useState(''), [busy, setBusy] = useState(false);
 
+  const [composerCatalog, setComposerCatalog] = useState<{id: string; models: string[]; error?: string} | null>(null);
+  useEffect(() => {
+    if (composerMenu !== 'model' || !profiles.some(saved => saved.id === profile.id)
+      || ['autoroute', 'claude', 'grok'].includes(profile.kind)) return;
+    let current = true;
+    void api.models(profile.id).then(items => {
+      if (current) setComposerCatalog({id: profile.id, models: [...new Set(items)]});
+    }).catch(error => {
+      if (current) setComposerCatalog({id: profile.id, models: [], error: message(error)});
+    });
+    return () => { current = false; };
+  }, [composerMenu, profile.id, profile.kind, profiles]);
+
   const [sessions, setSessions] = useState<NativeSession[]>([]), [sessionId, setSessionId] = useState('');
+  const current = sessions.find(tab => tab.id === sessionId);
 
   const binding = (globalThis as typeof globalThis & { cloudCodeDesktop?: {
     remoteWorkspace?: (id: string) => SshBinding | null;
   } }).cloudCodeDesktop?.remoteWorkspace?.(workspaceId) || null;
   const [remoteRequested, setRemoteRequested] = useState(false);
-  const remote = !!binding || remoteRequested;
+  const remote = !!binding || remoteRequested || current?.target.kind === 'ssh';
+  const [loadedScope, setLoadedScope] = useState('');
   const [sshSetup, setSshSetup] = useState(false);
   const [rememberedSsh, setRememberedSsh] = useState(() => readSshPreference(workspaceId));
   const [runs, setRuns] = useState<NativeRunSummary[]>([]), [runId, setRunId] = useState(''), [running, setRunning] = useState(false), [resumeId, setResumeId] = useState('');
@@ -103,7 +159,6 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
     }
   }, [openSshSetup, onSshSetupOpened, running]);
 
-  const resumePreviewRequest = useRef(0);
 
   const [attachments,setAttachments]=useState<{name:string;content:string}[]>([]);
   const [images,setImages]=useState<{name:string;data:string}[]>([]);
@@ -113,6 +168,47 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
   const attachmentSelection=useRef(0);
   useEffect(()=>{attachmentSelection.current++;setAttachments([]);return()=>{attachmentSelection.current++;};},[workspaceId,chatId]);
   const [prompt, setPrompt] = useState(''), [plan, setPlan] = useState(true), [steering, setSteering] = useState(''), [command, setCommand] = useState('');
+  const [autoApproveReads, setAutoApproveReads] = useState(() => {
+    const value = appPreferences.cloudCodeStorage?.getItem(readApprovalKey);
+    return value == null || value === 'true';
+  });
+  const [autoApproveWorkspace, setAutoApproveWorkspace] = useState(
+    () => appPreferences.cloudCodeStorage?.getItem(workspaceApprovalKey) === 'true'
+  );
+  const [savingApprovalPreference, setSavingApprovalPreference] = useState(false);
+  const changeApprovalPreference = async (key: string, enabled: boolean) => {
+    setSavingApprovalPreference(true);
+    try {
+      const storage = appPreferences.cloudCodeStorage;
+      if (storage) await storage.setItem(key, String(enabled));
+      else await invoke('ide_setting_write', { key, value: String(enabled) });
+      if (key === readApprovalKey) setAutoApproveReads(enabled);
+      else setAutoApproveWorkspace(enabled);
+    } catch (error) {
+      setNotice(message(error));
+    } finally {
+      setSavingApprovalPreference(false);
+    }
+  };
+  const selectImages = (files: File[]) => {
+    const selection = ++imageSelection.current;
+    setImageLoading(true);
+    void readImageAttachments(files).then(items => {
+      if (selection === imageSelection.current) setImages(items);
+    }).catch(error => {
+      if (selection === imageSelection.current) setNotice(message(error));
+    }).finally(() => {
+      if (selection === imageSelection.current) setImageLoading(false);
+    });
+  };
+  const selectAttachments = (files: File[]) => {
+    const selection = ++attachmentSelection.current;
+    void readTextAttachments(files).then(items => {
+      if (selection === attachmentSelection.current) setAttachments(items);
+    }).catch(error => {
+      if (selection === attachmentSelection.current) setNotice(message(error));
+    });
+  };
 
   const historyScope = workspaceId + ':' + (chatId || '');
   const [historyPosition, setHistoryPosition] = useState({ scope: historyScope, offset: 0 });
@@ -120,9 +216,37 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
   const [historyRevision, refreshHistory] = useState(0);
   useEffect(() => {
     setHistoryPosition(current => current.scope === historyScope ? current : { scope: historyScope, offset: 0 });
-    return () => { resumePreviewRequest.current++; };
   }, [historyScope]);
   const [activity, setActivity] = useState<NativeActivity|null>(null), [answer, setAnswer] = useState(''), [approval, setApproval] = useState<NativeEvent | null>(null);
+  const approvalCard = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!approvalReview || approvalReview.expiresAt <= Date.now()) return;
+    let alive = true;
+    void api.active(workspaceId).then(active => {
+      if (!alive) return;
+      if (active?.runId !== approvalReview.runId || active.approval?.approvalId !== approvalReview.approvalId) {
+        setNotice('This approval is no longer pending.');
+        return;
+      }
+      activeRun.current = active.runId;
+      setRunId(active.runId);
+      setSessionId(active.sessionId);
+      setActivity(active.activity || null);
+      setRunning(true);
+      setOtherChatActive(false);
+      setApproval(active.approval);
+    }).catch(error => { if (alive) setNotice(message(error)); });
+    return () => { alive = false; };
+  }, [approvalReview, workspaceId]);
+  useEffect(() => {
+    if (approvalReview && approval?.approvalId === approvalReview.approvalId && approval.runId === approvalReview.runId) {
+      const frame = requestAnimationFrame(() => {
+        approvalCard.current?.focus({ preventScroll: true });
+        approvalCard.current?.scrollIntoView({ block: 'nearest' });
+      });
+      return () => cancelAnimationFrame(frame);
+    }
+  }, [approvalReview, approval]);
 
   const historyScroll=useRef<HTMLElement>(null);
   const terminalRoot = useRef<HTMLDivElement>(null), terminal = useRef<Terminal | null>(null), selected = useRef('');
@@ -153,6 +277,8 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
   useEffect(() => {
 
     mounted.current = true; let alive = true; let off: (() => void) | undefined;
+    setPrompt('');
+    setMode('default');
 
     void (async () => {
 
@@ -190,7 +316,7 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
 
             if (activeRun.current) void api.cancel(activeRun.current).catch(() => {});
             setRemoteRequested(true);
-            setNotice('SSH disconnected. Check the terminal output, then reconnect or explicitly open a local terminal.');
+            setNotice('SSH disconnected. Reconnect to continue a remote task.');
 
           }
 
@@ -203,6 +329,7 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
 
         if (event.kind === 'route') setNotice(event.text || 'Switching selected model');
 
+        if (event.kind === 'harness-continue') setAnswer('');
         if (event.kind === 'text') setAnswer(value => (value + (event.text || '')).slice(-65536));
 
         if (event.kind === 'approval') setApproval(event);
@@ -211,7 +338,7 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
 
         if(event.activity)setActivity(event.activity);
 
-        if (event.kind === 'state' && ['completed', 'failed', 'cancelled'].includes(event.state || '')) { setRunning(false); setApproval(null); refreshHistory(value => value + 1); void api.records(workspaceId, chatId).then(value => { if (alive) setRuns(chatId ? value.filter(run => run.chatId === chatId) : value); }).catch(error => { if (alive) setNotice(message(error)); }); }
+        if (event.kind === 'state' && ['completed', 'failed', 'cancelled'].includes(event.state || '')) { setRunning(false); setApproval(null); if (event.state === 'completed') { setResumeId(''); setMode('default'); } refreshHistory(value => value + 1); void api.records(workspaceId, chatId).then(value => { if (alive) setRuns(chatId ? value.filter(run => run.chatId === chatId) : value); }).catch(error => { if (alive) setNotice(message(error)); }); }
 
       };
 
@@ -226,9 +353,10 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
       if (!alive) return;
 
       const history = chatId ? allHistory.filter(run => run.chatId === chatId) : allHistory;
-      setAnswer(history.at(-1)?.messages.filter(message => message.role === 'assistant').map(message => message.content || '').join('\n') || '');
-      setPrompt(''); setActivity(null); setResumeId(''); setApproval(null); setRunning(false); setRunId(''); setOtherChatActive(false); activeRun.current = '';
-      setProfiles(saved); if (saved.length) setProfile(saved[0]); setConfigOpen(open => open && !saved[0]?.model); setSessions(tabs); setSessionId((tabs.find(tab => tab.id === selected.current) || tabs.find(tab => !tab.exited))?.id || ''); setRuns(history);
+      setAnswer('');
+      setActivity(null); setResumeId(''); setApproval(null); setRunning(false); setRunId(''); setOtherChatActive(false); activeRun.current = '';
+      setProfiles(saved); if (saved.length) setProfile(saved[0]); setConfigOpen(open => open && !saved[0]?.model); setSessions(tabs); setSessionId((tabs.find(tab => tab.id === selected.current) || tabs.find(tab => !tab.exited && (binding ? tab.target.kind === 'ssh' : tab.target.kind === 'local')))?.id || ''); setRuns(history);
+      setLoadedScope(`${workspaceId}:${chatId || ''}`);
 
       if (state && chatId && state.chatId !== chatId) { setOtherChatActive(true); setNotice('Another chat in this workspace has an active task. Return to that chat to steer, approve, or stop it.'); }
       if (state && (!chatId || state.chatId === chatId)) { activeRun.current = state.runId; setRunId(state.runId); setSessionId(state.sessionId); setRunning(true); setApproval(state.approval); setActivity(state.activity||history.find(run=>run.id===state.runId)?.activity||null); }
@@ -274,8 +402,6 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
     }
   }, [theme]);
 
-  const current = sessions.find(tab => tab.id === sessionId);
-
   const signInOnly = profile.kind === 'claude' || profile.kind === 'grok';
   const officialApi = profile.kind === 'claude-api' || profile.kind === 'grok-api';
   const cli = signInOnly || profile.kind === 'codex' || profile.kind === 'antigravity';
@@ -283,21 +409,34 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
   const save = async () => { const secret = key; setKey(''); await api.saveProvider(profile, cli ? undefined : secret || undefined); setProfiles(await api.providers()); setReady(false); };
 
   const completedResume = runs.some(item => item.id === resumeId && item.status === 'completed');
+  const resumeRun = runs.find(item => item.id === resumeId);
+  const resumeProfile = resumeRun?.providerId && (unityRoute(modeForProvider(resumeRun.providerId)) || profiles.find(item => item.id === resumeRun.providerId));
+  const route = unityRoute(mode === 'default' ? appMode : mode);
+  const runProfile = resumeProfile || route || profile;
+  const runSignInOnly = runProfile.kind === 'claude' || runProfile.kind === 'grok';
+  const resumeTarget = resumeRun?.target;
+  const targetMatches = !resumeTarget || JSON.stringify(resumeTarget) === JSON.stringify(current?.target || {kind:'local'});
+  const resumePlan = resumeRun?.plan ?? plan;
+  useEffect(() => { setReady(false); }, [runProfile.id,runProfile.model]);
+  const latestRun = runs.at(-1);
+  const stoppedRun = latestRun && ['failed', 'interrupted', 'cancelled'].includes(latestRun.status) ? latestRun : null;
   const needsTerminal = current?.exited || (remote && current?.target.kind !== 'ssh');
   const block = otherChatActive ? { text: 'Another chat in this workspace has an active task. Switch to that chat to manage it.' }
     : completedResume ? { text: 'This task is complete. Start a new task to continue.', action: 'new' }
-    : !profile.model.trim() ? { text: 'Choose a model before sending.', action: 'model' }
+    : resumeRun?.providerId && (!resumeProfile || (resumeRun.model !== resumeProfile.model && !isUnityProvider(resumeRun.providerId))) ? { text: 'Restore the saved provider and model before resuming this task.', action: 'model' }
+    : !runProfile.model.trim() ? { text: 'Choose a model before sending.', action: 'model' }
+    : !targetMatches ? { text: 'Select the original workspace execution target to resume.', action: 'terminal' }
     : needsTerminal ? { text: remote ? 'Open an SSH terminal to run a task on the remote host.' : 'The terminal disconnected. Open a new tab to continue.', action: 'terminal' }
     : imageLoading ? { text: 'Preparing attached images…' }
-    : !plan && !ready ? { text: 'Agent tools have not been verified for this model.', action: 'probe' }
+    : !resumePlan && !ready ? { text: 'Agent tools have not been verified for this model.', action: 'probe' }
     : null;
-  const canSend = !signInOnly && !busy && !running && !block;
+  const canSend = !runSignInOnly && !busy && !running && !savingApprovalPreference && !block;
   const unity = activity?.unity;
   const runProbe = () => void perform(async () => {
     setChecking(true);
     try {
-      await save();
-      const result = await api.probe(profile.id);
+      if (runProfile === profile) await save();
+      const result = await api.probe(runProfile.id);
       setReady(result);
       setNotice(result ? 'Ready for agent tools.' : 'Chat only: model did not return a tool call. Use Plan Mode or select another model.');
     } finally { setChecking(false); }
@@ -309,6 +448,11 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
     setSessionId(id);
   };
   const openTerminalTab = () => void perform(() => openTerminal({ kind: 'local' }));
+  const useLocalWorkspace = () => {
+    setRemoteRequested(false);
+    setSessionId(sessions.find(tab => !tab.exited && tab.target.kind === 'local')?.id || '');
+    setNotice('New tasks will use this local workspace.');
+  };
   const lastSshTarget = current?.target.kind === 'ssh' ? current.target
     : sessions.filter(tab => tab.target.kind === 'ssh').at(-1)?.target;
   const connectSsh = async (target: SshTarget, remember: boolean) => {
@@ -410,23 +554,26 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
     return () => { active = false; };
   }, [mentionOpen]);
   const conversation=history.scope===historyScope?history.messages:[];
+  const latestRunMessage = historyOffset === 0 && runId
+    ? conversation.filter(item => item.runId === runId).at(-1)
+    : undefined;
+  const streamingReply = latestRunMessage?.role === 'user' ? answer : '';
+  const failedActionHistory = runs.slice().reverse().filter(item => !running || item.id !== runId).flatMap(item =>
+    (item.failedActions || []).map(step => ({runId:item.id,prompt:item.promptPreview,step})));
+
   const selectResume = (id: string) => {
-    const request = ++resumePreviewRequest.current;
     setResumeId(id);
-    setAnswer('');
-    if (!id) return;
-    void api.record(workspaceId, chatId, id).then(record => {
-      if (request === resumePreviewRequest.current) {
-        setAnswer(record?.messages.filter(item => item.role === 'assistant').map(item => item.content || '').join('\n') || '');
-      }
-    }).catch(error => {
-      if (request === resumePreviewRequest.current) setNotice(message(error));
-    });
+    const record = runs.find(run => run.id === id);
+    if (!record?.target) return;
+    const target = record.target;
+    setRemoteRequested(target.kind === 'ssh');
+    setSessionId(sessions.find(tab => !tab.exited && JSON.stringify(tab.target) === JSON.stringify(target))?.id || '');
+    setPlan(record.plan);
   };
 
   useEffect(()=>()=>{void invoke('companion_publish',{context:null}).catch(()=>{});},[workspaceId,chatId]);
-  useEffect(()=>{let alive=true;let off:(()=>void)|undefined;void listen<{workspaceId:string;chatId?:string;runId:string}>('native-companion-run',event=>{const value=event.payload;if(value.workspaceId!==workspaceId||value.chatId!==(chatId||null))return;resumePreviewRequest.current++;activeRun.current=value.runId;setRunId(value.runId);setAnswer('');setActivity(null);setRunning(!completedRuns.current.has(value.runId));void Promise.all([api.active(workspaceId),api.records(workspaceId,chatId)]).then(async([active,records])=>{if(!alive||activeRun.current!==value.runId)return;let record=records.find(item=>item.id===value.runId);if(completedRuns.current.has(value.runId)&&record&&!['completed','failed','cancelled'].includes(record.status)){records=await api.records(workspaceId,chatId);record=records.find(item=>item.id===value.runId);}if(!alive||activeRun.current!==value.runId)return;const finished=completedRuns.current.has(value.runId)||Boolean(record&&['completed','failed','cancelled'].includes(record.status));setRunning(!finished&&active?.runId===value.runId);setApproval(finished?null:active?.approval||null);setRuns(records);refreshHistory(current=>current+1);}).catch(error=>{if(alive)setNotice(message(error));});}).then(value=>{if(alive)off=value;else value();});return()=>{alive=false;off?.();};},[workspaceId,chatId]);
-  useEffect(()=>{const timer=setTimeout(()=>{void invoke('companion_publish',{context:{workspaceId,chatId:chatId||null,providerId:profile.id,agentContext:runs.find(item=>item.id===resumeId)?.context||agentContext,sessionId:sessionId||'00000000-0000-0000-0000-000000000000',workspaceName:workspaceName||workspaceId,provider:profile.name,model:profile.model,plan,busy:running,canSend,approval:Boolean(approval),messages:recentCompanionMessages(runs),streaming:answer.slice(-8000),status:running?'Working':'Ready',notice:notice.slice(0,1000)}}).catch(()=>{});},250);return()=>clearTimeout(timer);},[workspaceId,workspaceName,chatId,profile.id,profile.name,profile.model,sessionId,plan,running,canSend,approval,answer,notice,runs,agentContext,resumeId]);
+  useEffect(()=>{let alive=true;let off:(()=>void)|undefined;void listen<{workspaceId:string;chatId?:string;runId:string}>('native-companion-run',event=>{const value=event.payload;if(value.workspaceId!==workspaceId||value.chatId!==(chatId||null))return;activeRun.current=value.runId;setRunId(value.runId);setAnswer('');setActivity(null);setRunning(!completedRuns.current.has(value.runId));void Promise.all([api.active(workspaceId),api.records(workspaceId,chatId)]).then(async([active,records])=>{if(!alive||activeRun.current!==value.runId)return;let record=records.find(item=>item.id===value.runId);if(completedRuns.current.has(value.runId)&&record&&!['completed','failed','cancelled'].includes(record.status)){records=await api.records(workspaceId,chatId);record=records.find(item=>item.id===value.runId);}if(!alive||activeRun.current!==value.runId)return;const finished=completedRuns.current.has(value.runId)||Boolean(record&&['completed','failed','cancelled'].includes(record.status));setRunning(!finished&&active?.runId===value.runId);setApproval(finished?null:active?.approval||null);setRuns(records);refreshHistory(current=>current+1);}).catch(error=>{if(alive)setNotice(message(error));});}).then(value=>{if(alive)off=value;else value();});return()=>{alive=false;off?.();};},[workspaceId,chatId]);
+  useEffect(()=>{const timer=setTimeout(()=>{void invoke('companion_publish',{context:{workspaceId,chatId:chatId||null,providerId:runProfile.id,agentContext:runs.find(item=>item.id===resumeId)?.context||agentContext,sessionId:sessionId||'00000000-0000-0000-0000-000000000000',workspaceName:workspaceName||workspaceId,provider:runProfile.name,model:runProfile.model,plan:resumePlan,busy:running,canSend,approval:Boolean(approval),messages:recentCompanionMessages(runs),streaming:answer.slice(-8000),status:running?'Working':'Ready',notice:notice.slice(0,1000)}}).catch(()=>{});},250);return()=>clearTimeout(timer);},[workspaceId,workspaceName,chatId,runProfile.id,runProfile.name,runProfile.model,sessionId,resumePlan,running,canSend,approval,answer,notice,runs,agentContext,resumeId]);
   const terminalView = <>
 
     <div className="flex flex-wrap gap-2">
@@ -436,7 +583,7 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
     </div>
     {sshSetup && <NativeSshSetup binding={binding}
       initial={lastSshTarget?.kind === 'ssh' ? lastSshTarget : rememberedSsh}
-      close={() => setSshSetup(false)} connect={connectSsh} />}
+      close={() => setSshSetup(false)} connect={connectSsh} createWorkspace={onCreateSshWorkspace && (target => { setSshSetup(false); onCreateSshWorkspace(target); })} />}
 
     <div className="flex flex-wrap gap-2">{sessions.map(tab => <div key={tab.id} className="flex gap-1"><button disabled={running} aria-pressed={sessionId === tab.id} onClick={() => { setSessionId(tab.id); setRemoteRequested(tab.target.kind === 'ssh'); }}>{label(tab.target)}{tab.exited ? ' (disconnected)' : ''}</button><button aria-label="Close terminal tab" disabled={running} onClick={() => void perform(async () => { closing.current.add(tab.id); await api.close(tab.id); buffers.current.delete(tab.id); setSessions(items => items.filter(item => item.id !== tab.id)); if (sessionId === tab.id) setSessionId(''); })}>×</button></div>)}</div>
 
@@ -449,22 +596,32 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
   </>;
 
   useEffect(() => {
-    if (!repositoryDraft || running) return;
+    if (!repositoryDraft || running || loadedScope !== `${workspaceId}:${chatId || ''}`) return;
     setPlan(true);
+    if (repositoryDraft.providerId) {
+      const nextMode = modeForProvider(repositoryDraft.providerId);
+      setMode(nextMode);
+      const model = profiles.find(item => item.id === repositoryDraft.providerId);
+      if (model) setProfile(model);
+    }
     setPrompt(value => value ? value + "\n\n" + repositoryDraft.text : repositoryDraft.text);
     onDraftConsumed?.();
-  }, [repositoryDraft, running, onDraftConsumed]);
+  }, [repositoryDraft, running, loadedScope, workspaceId, chatId, profiles, onDraftConsumed]);
 
-  return <section ref={agentPanel} className="cc-native-controls cc-agent flex flex-col min-h-0 flex-1 gap-3" aria-label="Native agent and terminal">
+  const activeContext = runs.find(item => item.id === resumeId)?.context || agentContext;
+  const fetchModels = async () => { setModels([]); await save(); const fetched = [...new Set(await api.models(profile.id))]; setModels(fetched); setComposerCatalog({id: profile.id, models: fetched}); setNotice(profile.kind === 'autoroute' ? 'Autoroute chooses a model from your connected providers. Select auto/coding or auto/offline.' : fetched.length ? `Loaded ${fetched.length} models. Choose one under Fetched models.` : 'No models were returned by this connection.'); };
 
-    <section aria-label="AI provider and model" className="cc-provider-panel">
+  return <section ref={agentPanel} className="cc-native-controls cc-agent flex flex-col min-h-0 min-w-0 flex-1 gap-3" aria-label="Native agent and terminal">
+
+    <div className="native-chat-scroll">
+    <section ref={providerPanel} aria-label="AI provider and model" className="cc-provider-panel">
       <div className="flex flex-wrap items-center gap-3">
-        <strong>{profile.name || 'No provider'}</strong>
-        {profile.kind === 'autoroute' || models.length > 0 ? <ModelPicker label="Active model"
+        <strong>{runProfile.name || 'No provider'}</strong>
+        {runProfile === profile && (profile.kind === 'autoroute' || models.length > 0) ? <ModelPicker label="Active model"
           models={profile.kind === 'autoroute' ? ['auto/coding', 'auto/offline'] : models} value={profile.model}
           disabled={busy || checking || running} checks={ready ? { [profile.model]: { status: 'ready' } } : {}}
           onChange={model => { setProfile({ ...profile, model }); setReady(false); }} />
-          : <span className="text-neutral-300">{profile.model || 'No model selected'}</span>}
+          : <span className="text-neutral-300">{runProfile.model || 'No model selected'}</span>}
         {running && unity && <span className="cc-badge text-xs" aria-live="polite">
           {unity.tier === 'Expert' ? 'Expert: Paid' : 'Worker: Local'} · {unity.paidTurnsUsed}/{unity.maxPaidTurns} Expert turns used
         </span>}
@@ -498,9 +655,9 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
       </fieldset>
 
       {signInOnly && <p className="text-xs text-neutral-400">Browser sign-in is for the official CLI. Choose the corresponding API provider for CloudCode chat and model discovery.</p>}
-      <div className="mt-3 flex flex-wrap items-center gap-2">{cli && <button type="button" className="cc-btn cc-btn-primary" disabled={busy} onClick={() => void perform(async () => { await save(); setAuthOpen(true); })}>Sign in with {profile.kind === 'codex' ? 'ChatGPT' : profile.kind === 'claude' ? 'Claude' : profile.kind === 'grok' ? 'Grok' : 'Google'}</button>}<button className="cc-btn cc-btn-secondary" disabled={busy} onClick={() => void perform(save)}>Save connection</button><button className="cc-btn cc-btn-secondary" disabled={busy || signInOnly} onClick={() => void perform(async () => { setModels([]); await save(); const fetched = [...new Set(await api.models(profile.id))]; setModels(fetched); setNotice(profile.kind === 'autoroute' ? 'Autoroute chooses a model from your connected providers. Select auto/coding or auto/offline.' : fetched.length ? `Loaded ${fetched.length} models. Choose one under Fetched models.` : 'No models were returned by this connection.'); })}>Fetch models</button><button type="button" className="cc-btn cc-btn-primary" disabled={busy || signInOnly || !profile.model} onClick={runProbe}>Check agent tools</button>{checking && <button className="cc-btn cc-btn-danger" onClick={() => void api.cancelProbe(profile.id).catch(error => setNotice(message(error)))}>Cancel model check</button>}{ready && <span className="cc-tools-ready">Ready for agent tools</span>}</div>
+      <div className="mt-3 flex flex-wrap items-center gap-2">{cli && <button type="button" className="cc-btn cc-btn-primary" disabled={busy} onClick={() => void perform(async () => { await save(); setAuthOpen(true); })}>Sign in with {profile.kind === 'codex' ? 'ChatGPT' : profile.kind === 'claude' ? 'Claude' : profile.kind === 'grok' ? 'Grok' : 'Google'}</button>}<button className="cc-btn cc-btn-secondary" disabled={busy} onClick={() => void perform(save)}>Save connection</button><button className="cc-btn cc-btn-secondary" disabled={busy || signInOnly} onClick={() => void perform(fetchModels)}>Fetch models</button><button type="button" className="cc-btn cc-btn-primary" disabled={busy || runSignInOnly || !runProfile.model} onClick={runProbe}>Check agent tools</button>{checking && <button className="cc-btn cc-btn-danger" onClick={() => void api.cancelProbe(runProfile.id).catch(error => setNotice(message(error)))}>Cancel model check</button>}{ready && <span className="cc-tools-ready">Ready for agent tools</span>}</div>
 
-      {profile.kind === 'autoroute' && <NativeAutoroute profiles={profiles} changed={() => setReady(false)} />}
+      {runProfile.kind === 'autoroute' && <NativeAutoroute profiles={profiles} changed={() => setReady(false)} />}
       </div>
     </section>
 
@@ -517,53 +674,162 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
         <button className="cc-btn cc-btn-secondary" disabled={reflectionBusy} onClick={() => setReflection(null)}>Close</button>
       </div>
     </section>}
-    <NativeAgentContext value={runs.find(item=>item.id===resumeId)?.context||agentContext} changed={setAgentContext} privacyChanged={()=>setReady(false)} disabled={busy||running||Boolean(resumeId)}/>
+
     <NativeRecoveredTasks workspaceId={workspaceId} disabled={busy||running} review={text=>{setPlan(true);setPrompt(value=>value?value+"\n\n"+text:text);}}/>
 
     {notice && <p role="alert" className="text-amber-300 whitespace-pre-wrap">{notice}</p>}
+    {!running && !otherChatActive && stoppedRun && !resumeId && <div className="flex flex-wrap items-center gap-2">
+      <button type="button" className="cc-btn cc-btn-secondary" disabled={busy} onClick={() => {
+        selectResume(stoppedRun.id);
+        promptInput.current?.focus();
+      }}>Resume last task</button>
+      <small>Review the activity, then enter what to do next.</small>
+    </div>}
 
     {terminalHost ? createPortal(terminalView, terminalHost) : terminalView}
 
-    {activity&&running&&<NativeActivityTimeline activity={activity} live onStop={()=>void api.cancel(runId).catch(error=>setNotice(message(error)))}/>}
-    {runs.filter(run=>run.status!=='completed'&&run.id!== (running?runId:'')&&run.activity).slice(-10).map(run=><NativeActivityTimeline key={run.id} activity={run.activity!}/>)}
-
     {conversation.length > 0 && <section ref={historyScroll} aria-label="Conversation history" className="max-h-80 overflow-auto space-y-2">
       {history.total > historyOffset + 100 && <button onClick={() => setHistoryPosition({ scope: historyScope, offset: historyOffset + 100 })}>Load older messages</button>}
-      {<VirtualRows deferOffscreen height={320} overscan={240} key={`${workspaceId}:${chatId}:${historyOffset}`} scrollRef={historyScroll} stickToBottom={historyOffset===0} items={conversation} estimate={120} getKey={(message:(typeof conversation)[number])=>`${message.runId}:${message.index}`} render={(message:(typeof conversation)[number],index:number) => <article key={`${message.runId}:${message.index}`} aria-label={message.role === 'assistant' && historyOffset === 0 && index === conversation.length - 1 ? 'Agent response' : undefined} className={`rounded-xl border border-white/5 p-3 whitespace-pre-wrap ${message.role === 'user' ? 'bg-neutral-800' : 'bg-neutral-900/50'}`}><small className="block text-neutral-400">{message.role === 'user' ? 'You' : 'Assistant'}</small>{message.activity&&<NativeActivityTimeline activity={message.activity} onDistill={message.canDistill ? () => setReflection({runId: message.runId, scope: reflectionScope}) : undefined} />}{message.content}{message.imageAttachments?.map(image=><small className="block" key={image.id}>Attached image: {image.name}</small>)}</article>} />}
+      {failedActionHistory.length > 0 && <details className="native-past-activity" aria-label="Failed actions">
+        <summary>Failed actions · {failedActionHistory.length}</summary>
+        {failedActionHistory.map(({runId,prompt,step}) => <details key={`${runId}:${step.id}`}>
+          <summary>{step.title}</summary>
+          {prompt && <small>{prompt}</small>}
+          <pre className="max-h-44 overflow-auto whitespace-pre-wrap break-words">{step.result || 'No result was recorded.'}</pre>
+        </details>)}
+      </details>}
+      <VirtualRows deferOffscreen height={320} overscan={240} key={`${workspaceId}:${chatId}:${historyOffset}`}
+        scrollRef={historyScroll} stickToBottom={historyOffset===0} items={conversation} estimate={120}
+        getKey={(message:(typeof conversation)[number])=>`${message.runId}:${message.index}`}
+        render={(message:(typeof conversation)[number],index:number) => <>
+          <article aria-label={message.role === 'assistant' && historyOffset === 0 && index === conversation.length - 1 ? 'Agent response' : undefined}
+            className={`rounded-xl border border-white/5 p-3 whitespace-pre-wrap ${message.role === 'user' ? 'bg-neutral-800' : 'bg-neutral-900/50'}`}>
+            <small className="block text-neutral-400">{message.role === 'user' ? 'You' : 'Assistant'}</small>
+            {message.content}
+            {message.imageAttachments?.map(image=><small className="block" key={image.id}>Attached image: {image.name}</small>)}
+          </article>
+          {message.pullRequestDraft && <details className="native-past-activity mt-2">
+            <summary>Pull request draft · unpublished</summary>
+            <strong>{message.pullRequestDraft.title}</strong>
+            <div className="whitespace-pre-wrap break-words">{message.pullRequestDraft.body}</div>
+          </details>}
+          {message.activity && <div className="mt-2" role="group" aria-label="Saved task activity">
+            <NativeActivityTimeline activity={message.activity} onDistill={message.canDistill
+              ? () => setReflection({runId: message.runId, scope: reflectionScope})
+              : undefined} />
+          </div>}
+          {streamingReply && message === latestRunMessage && <article className="mt-2 whitespace-pre-wrap rounded-xl border border-white/5 p-3" aria-label="Agent response">
+            <small className="block text-neutral-400">Assistant</small>{streamingReply}
+          </article>}
+        </>} />
       {historyOffset > 0 && <button onClick={() => setHistoryPosition({ scope: historyScope, offset: 0 })}>Latest messages</button>}
     </section>}
-    {answer && !runs.some(run => run.id === runId && run.status === 'completed') && Boolean(runId) && <article className="max-h-64 overflow-auto whitespace-pre-wrap rounded-xl border border-white/5 p-3" aria-label="Agent response">{answer}</article>}
-    {approval && <section role="dialog" aria-label="Agent action approval" className="cc-approval rounded-xl p-3">{approval.tool === 'unity_escalate' ? <><strong>Ask an Expert?</strong><p>{String(approval.arguments?.reason || 'The Worker needs help.')}</p><p>{Array.isArray(approval.arguments?.models) ? approval.arguments.models.join(' → ') : null}</p><small>The selected Expert receives the task context and may use paid quota.</small></> : <strong>Approve {approval.tool} on {approval.tool?.startsWith('mcp_') ? 'connected MCP server (desktop connection)' : approval.target ? label(approval.target) : 'workspace'}?</strong>}{typeof approval.expiresAt === 'number' && <ApprovalCountdown key={approval.approvalId} expiresAt={approval.expiresAt} />}{approval.tool !== 'unity_escalate' && <pre className="max-h-48 overflow-auto whitespace-pre-wrap">{JSON.stringify(approval.arguments, null, 2)}</pre>}<div className="mt-3 flex flex-wrap gap-2"><button className="cc-btn cc-btn-primary" onClick={() => void api.approve(runId, approval.approvalId!, true).catch(error => setNotice(message(error)))}>Approve</button><button className="cc-btn cc-btn-secondary" onClick={() => void api.approve(runId, approval.approvalId!, false).catch(error => setNotice(message(error)))}>Reject</button></div></section>}
+    {activity&&running&&<NativeActivityTimeline key={runId} activity={activity} live onStop={()=>void api.cancel(runId).catch(error=>setNotice(message(error)))}/>}
+    </div>
+    <div className="native-chat-footer" ref={composerRef} onKeyDown={event => {
+      if (event.key === 'Escape' && composerMenu && !event.defaultPrevented && !event.nativeEvent.isComposing) {
+        setComposerMenu(null); (menuTrigger.current?.checkVisibility() ? menuTrigger.current : promptInput.current)?.focus();
+      }
+    }}>
+    {approval && <section ref={approvalCard} tabIndex={-1} role="dialog" aria-label="Agent action approval" className="cc-approval rounded-xl p-3">{approval.tool === 'unity_escalate' ? <><strong>Ask an Expert?</strong><p>{String(approval.arguments?.reason || 'The Worker needs help.')}</p><p>{Array.isArray(approval.arguments?.models) ? approval.arguments.models.join(' → ') : null}</p><small>The selected Expert receives the task context and may use paid quota.</small></> : <strong>Approve {approval.tool} on {approval.tool?.startsWith('mcp_') ? 'connected MCP server (desktop connection)' : approval.target ? label(approval.target) : 'workspace'}?</strong>}{typeof approval.expiresAt === 'number' && <ApprovalCountdown key={approval.approvalId} expiresAt={approval.expiresAt} />}{approval.tool !== 'unity_escalate' && <pre className="max-h-48 overflow-auto whitespace-pre-wrap">{JSON.stringify(approval.arguments, null, 2)}</pre>}<div className="mt-3 flex flex-wrap gap-2"><button className="cc-btn cc-btn-primary" onClick={() => void api.approve(runId, approval.approvalId!, true).catch(error => setNotice(message(error)))}>Approve</button><button className="cc-btn cc-btn-secondary" onClick={() => void api.approve(runId, approval.approvalId!, false).catch(error => setNotice(message(error)))}>Reject</button></div></section>}
 
-    <div className="flex gap-2"><label><input type="checkbox" checked={plan} disabled={running} onChange={event => setPlan(event.target.checked)} />Plan Mode (read only)</label><select aria-label="Resume task" disabled={running} value={resumeId} onChange={event => selectResume(event.target.value)}><option value="">New task</option>{runs.slice(-100).map(run => <option key={run.id} value={run.id}>{run.status} · {run.promptPreview}</option>)}</select></div>
-
-    <label className="cc-attachment">Attach images<input aria-label="Attach images" type="file" accept="image/png,image/jpeg,image/webp" multiple disabled={running||busy||imageLoading} onChange={event=>{const files=Array.from(event.target.files||[]);event.target.value='';const selection=++imageSelection.current;setImageLoading(true);void readImageAttachments(files).then(items=>{if(selection===imageSelection.current)setImages(items);}).catch(error=>{if(selection===imageSelection.current)setNotice(message(error));}).finally(()=>{if(selection===imageSelection.current)setImageLoading(false);});}} /></label>
-    <small>Images are resized to 1280 pixels and converted to JPEG before sending. Choose an image-capable Ollama or compatible model; CLI routes cannot carry images.</small>
-    {images.map((image,index)=><div key={index}><img src={'data:image/jpeg;base64,'+image.data} alt={image.name} width={128}/><button disabled={running} onClick={()=>setImages(items=>items.filter((_,i)=>i!==index))}>Remove image {image.name}</button></div>)}
-    <label className="cc-attachment">Attach text or code files (8 KiB total)<input aria-label="Attach text or code files" type="file" multiple disabled={running||busy} onChange={event=>{const files=Array.from(event.target.files||[]);event.target.value='';const selection=++attachmentSelection.current;void readTextAttachments(files).then(items=>{if(selection===attachmentSelection.current)setAttachments(items);}).catch(error=>{if(selection===attachmentSelection.current)setNotice(message(error));});}} /></label>
-    {attachments.map((file,index)=><span key={index}>{file.name}<button disabled={running} onClick={()=>setAttachments(items=>items.filter((_,i)=>i!==index))}>Remove {file.name}</button></span>)}
     {!running && block && <div id="native-send-block-reason" role="status" className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-400/25 p-2 text-sm text-amber-200">
       <span>{block.text}</span>
-      {block.action === 'model' && <button className="cc-btn cc-btn-secondary" type="button" onClick={() => setConfigOpen(true)}>Configure model</button>}
+      {block.action === 'model' && <button className="cc-btn cc-btn-secondary" type="button" onClick={configureFromComposer}>Configure model</button>}
       {block.action === 'probe' && <>
         <button type="button" className="cc-btn cc-btn-primary" disabled={busy || checking} onClick={runProbe}>Check agent tools</button>
         <button className="cc-btn cc-btn-secondary" type="button" onClick={() => setPlan(true)}>Switch to Plan Mode</button>
       </>}
       {block.action === 'terminal' && <button type="button" disabled={busy} onClick={remote ? () => setSshSetup(true) : openTerminalTab}>{remote ? 'Set up SSH connection' : 'Open local terminal'}</button>}
+      {block.action === 'terminal' && !resumeId && (!binding
+        ? <button className="cc-btn cc-btn-secondary" type="button" disabled={busy} onClick={useLocalWorkspace}>Use local workspace</button>
+        : onUseLocalWorkspace && localWorkspaces.length > 0 && <select aria-label="Use local workspace" value="" disabled={busy || imageLoading || !!attachments.length || !!images.length} onChange={event => {
+          const id = event.target.value;
+          if (id) void perform(() => onUseLocalWorkspace(id, prompt, runProfile.id));
+        }}><option value="">Use local workspace…</option>{localWorkspaces.map(workspace => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}</select>)}
+      {block.action === 'terminal' && binding && !resumeId && (!!attachments.length || !!images.length || imageLoading) && <small>Remove attachments before moving this draft to another workspace.</small>}
       {block.action === 'new' && <button className="cc-btn cc-btn-secondary" type="button" onClick={() => { setResumeId(''); setAnswer(''); }}>Start new task</button>}
     </div>}
-    <div className="relative">
+    <div className="native-chat-composer relative" data-native-attachment-drop onDrop={event => {
+      if (!event.dataTransfer.types.includes('Files')) return;
+      event.preventDefault();
+      if (running || busy) return;
+      const files = Array.from(event.dataTransfer.files);
+      const pictures = files.filter(file => file.type.startsWith('image/'));
+      const textFiles = files.filter(file => !file.type.startsWith('image/'));
+      if (pictures.length && !imageLoading) selectImages(pictures);
+      if (textFiles.length) selectAttachments(textFiles);
+    }}>
     {mention && <AtMentionMenu items={skillMentions} query={mention.query} registerKeyHandler={handler => { mentionKeys.current = handler; }} onClose={() => setMentionDismissed(true)} onSelect={item => {
       const next = applyAtMention(prompt, mention, item.tag);
       setPrompt(next.value);
       setPromptCursor(next.cursor);
       requestAnimationFrame(() => { promptInput.current?.focus(); promptInput.current?.setSelectionRange(next.cursor, next.cursor); });
     }} />}
-    <textarea ref={promptInput} aria-label="Native agent prompt" placeholder="Ask about this workspace or describe a change" aria-describedby={!running && block ? 'native-send-block-reason' : undefined} className="w-full bg-neutral-900 rounded-xl p-3" rows={3} value={prompt} disabled={running} onChange={event => { setPrompt(event.target.value); setPromptCursor(event.target.selectionStart); setMentionDismissed(false); }} onSelect={event => setPromptCursor(event.currentTarget.selectionStart)} onKeyDown={event => { if (mention) mentionKeys.current(event); }} />
+    {running && <input aria-label="Steering direction" className="native-chat-draft" placeholder="Give the agent a new direction" value={steering} onChange={event => setSteering(event.target.value)} />}
+    <textarea hidden={running} ref={promptInput} aria-label="Native agent prompt" placeholder="Ask about this workspace or describe a change" aria-describedby={!running && block ? 'native-send-block-reason' : undefined} className="native-chat-draft" rows={2} value={prompt} disabled={running} onChange={event => { setPrompt(event.target.value); setPromptCursor(event.target.selectionStart); setMentionDismissed(false); }} onSelect={event => setPromptCursor(event.currentTarget.selectionStart)} onKeyDown={event => { if (mention) mentionKeys.current(event); }} />
+    <div ref={setAttachmentChips} className="native-composer-chips" />
+    <div id="native-composer-options" tabIndex={-1} className="native-composer-options" hidden={!composerMenu}>
+      {composerMenu === 'model' && <>
+        <UnityModePicker value={mode} change={setMode} disabled={running||busy||checking||Boolean(resumeId)}/>
+        {route ? <><small>Uses the local Workers and Expert settings from Autoroute.</small><button type="button" onClick={configureFromComposer}>Configure Unity routing</button></> : <>
+        <label>Saved AI provider<select aria-label="Saved AI provider" value={profile.id} disabled={running || busy || checking || Boolean(resumeId)} onChange={event => {
+          const next = profiles.find(item => item.id === event.target.value);
+          if (next) { setProfile(next); setKey(''); setModels([]); setReady(false); }
+        }}>{!profiles.some(item => item.id === profile.id) && <option value={profile.id}>{profile.name}</option>}
+          {profiles.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+        <ModelPicker label="Composer model" models={profile.kind === 'autoroute' ? ['auto/coding', 'auto/offline'] : Array.from(new Set([profile.model, ...models, ...(composerCatalog?.id === profile.id ? composerCatalog.models : [])].filter(Boolean)))}
+          value={profile.model} disabled={running || busy || checking || Boolean(resumeId)} onChange={model => { setProfile({ ...profile, model }); setReady(false); }} />
+        {composerCatalog?.id === profile.id && composerCatalog.error && <small role="status">Could not load models. {composerCatalog.error}</small>}
+        {signInOnly && <small>Use the corresponding API connection for chat.</small>}
+        <div className="native-composer-shortcuts">
+          <button type="button" disabled={running || busy || checking || signInOnly} onClick={() => { void perform(fetchModels); }}>Fetch models</button>
+          <button type="button" onClick={configureFromComposer}>Configure connection</button>
+        </div>
+        </>}
+      </>}
+      <div hidden={composerMenu !== 'agent' && composerMenu !== 'skills'}>
+<NativeAgentContext compactSection={composerMenu === 'skills' ? 'skills' : 'agent'} value={runs.find(item=>item.id===resumeId)?.context||agentContext} changed={setAgentContext} privacyChanged={()=>setReady(false)} disabled={busy||running||Boolean(resumeId)}/>
+      </div>
+      <div hidden={composerMenu !== 'plan'}>
+        <label><input type="checkbox" checked={resumePlan} disabled={running||Boolean(resumeId)} onChange={event => setPlan(event.target.checked)} /> Plan Mode (read only)</label>
+      </div>
+      <div hidden={composerMenu !== 'more'}>
+        <div className="native-composer-shortcuts native-overflow-controls">
+          {(['agent', 'skills', 'plan'] as const).map(menu => <button key={menu} type="button" onClick={() => setComposerMenu(menu)}>{menu === 'agent' ? 'Agent' : menu === 'skills' ? 'Skills' : 'Plan'}</button>)}
+        </div>
+      <label title="Automatically approve ordinary workspace reads in Act Mode">
+        <input type="checkbox" checked={autoApproveReads || autoApproveWorkspace} disabled={savingApprovalPreference || autoApproveWorkspace}
+          onChange={event => void changeApprovalPreference(readApprovalKey, event.target.checked)} /> Auto-approve workspace reads
+      </label>
+      <label title="In Act Mode, skip approval for workspace reads, file edits, commands, and tests. Commands run with your account’s permissions.">
+        <input type="checkbox" checked={autoApproveWorkspace} disabled={savingApprovalPreference}
+          onChange={event => void changeApprovalPreference(workspaceApprovalKey, event.target.checked)} /> Auto-approve all workspace actions
+      </label>
+      <select aria-label="Resume task" disabled={running} value={resumeId} onChange={event => selectResume(event.target.value)}><option value="">New task</option>{runs.slice(-100).map(run => <option key={run.id} value={run.id}>{run.status} · {run.promptPreview}</option>)}</select>
+      </div>
     </div>
+    <div className="native-composer-toolbar">
+    <NativeAttachmentMenu key={historyScope} chipHost={attachmentChips} onOpen={() => setComposerMenu(null)} disabled={running || busy} imageLoading={imageLoading} images={images} files={attachments}
+      onImages={selectImages} onFiles={selectAttachments}
+      removeImage={index => setImages(items => items.filter((_, i) => i !== index))}
+      removeFile={index => setAttachments(items => items.filter((_, i) => i !== index))} />
+      {([
+        ['model', (isUnityProvider(runProfile.id) ? runProfile.name : runProfile.model) || 'Model'],
+        ['agent', (activeContext?.agent || 'Agent').replace(/^agency-/, '').replaceAll('-', ' ')],
+        ['skills', activeContext?.skills.length ? `Skills ${activeContext.skills.length}` : 'Skills'],
+        ['plan', plan ? 'Plan' : 'Act'],
+        ['more', 'More'],
+      ] as const).map(([menu, label]) => <button key={menu} type="button"
+        className={`cc-btn cc-btn-secondary native-composer-trigger native-composer-${menu}`}
+        aria-label={menu === 'model' ? `Model: ${label}` : menu === 'agent' ? `Agent: ${label}` : label}
+        title={label} aria-expanded={composerMenu === menu} aria-controls="native-composer-options"
+        onClick={event => toggleComposerMenu(menu, event.currentTarget)}><span>{label}</span><span aria-hidden="true">⌄</span></button>)}
+    {running ? <div className="native-composer-run"><button disabled={!steering.trim()} onClick={() => void perform(async () => { await api.steer(runId, steering); setSteering(''); setNotice('Direction queued. Generation stops now; an active command finishes before the next step.'); })}>Steer</button><button className="cc-btn cc-btn-primary" onClick={() => void api.cancel(runId).catch(error => setNotice(message(error)))}>Stop</button></div> : <button className="cc-btn cc-btn-primary native-composer-send" disabled={!canSend || !prompt.trim()} onClick={() => void perform(async () => {  setComposerMenu(null); setAnswer(''); setActivity(null); starting.current = true; setRunning(true); try { const persisted=profiles.find(item=>item.id===profile.id);if(!resumeId&&runProfile===profile&&(!persisted||JSON.stringify(persisted)!==JSON.stringify(profile)||key))await save(); const id = await api.start(workspaceId, sessionId||'00000000-0000-0000-0000-000000000000', runProfile.id, attachmentPrompt(prompt,attachments), resumePlan, resumeId, chatId, images, resumeId?undefined:agentContext||undefined); setPrompt(''); setPromptCursor(0); imageSelection.current++;setImages([]);attachmentSelection.current++;setAttachments([]); activeRun.current = id; setRunId(id); setHistoryPosition({ scope: historyScope, offset: 0 }); refreshHistory(value => value + 1); starting.current = false; queued.current.splice(0).filter(event => event.runId === id).forEach(event => handleEvent.current(event)); } catch (error) { starting.current = false; queued.current = []; setRunning(false); throw error; } })}>{completedResume ? 'Completed — choose New task' : resumeId ? 'Resume explicitly' : 'Send task'}</button>}
 
-    {running ? <div className="flex gap-2"><input aria-label="Steering direction" className="flex-1 bg-neutral-900 p-2 rounded-lg" value={steering} onChange={event => setSteering(event.target.value)} /><button disabled={!steering.trim()} onClick={() => void perform(async () => { await api.steer(runId, steering); setSteering(''); setNotice('Direction queued. Generation stops now; an active command finishes before the next step.'); })}>Steer</button><button className="text-red-300" onClick={() => void api.cancel(runId).catch(error => setNotice(message(error)))}>Stop</button></div> : <button className="cc-btn cc-btn-primary self-end" disabled={!canSend || !prompt.trim()} onClick={() => void perform(async () => { resumePreviewRequest.current++; setAnswer(''); setActivity(null); starting.current = true; setRunning(true); try { const persisted=profiles.find(item=>item.id===profile.id);if(!persisted||JSON.stringify(persisted)!==JSON.stringify(profile)||key)await save(); const id = await api.start(workspaceId, sessionId||'00000000-0000-0000-0000-000000000000', profile.id, attachmentPrompt(prompt,attachments), plan, resumeId, chatId, images, resumeId?undefined:agentContext||undefined); imageSelection.current++;setImages([]);attachmentSelection.current++;setAttachments([]); activeRun.current = id; setRunId(id); starting.current = false; queued.current.splice(0).filter(event => event.runId === id).forEach(event => handleEvent.current(event)); } catch (error) { starting.current = false; queued.current = []; setRunning(false); throw error; } })}>{completedResume ? 'Completed — choose New task' : resumeId ? 'Resume explicitly' : 'Send task'}</button>}
-
+    </div>
+    </div>
+    </div>
   </section>;
 
 }

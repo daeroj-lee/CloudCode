@@ -117,6 +117,9 @@
 .duck-message em { display: block; padding-top: 3px; color: #a1a1aa; font-size: 11px; }
 .duck-working { color: #f5df89 !important; font-size: 11px; }
 .duck-notice { padding: 4px 10px; max-height: 45px; overflow-y: auto; color: #a1a1aa; font-size: 11px; }
+.duck-command-review { display: grid; gap: 5px; margin: 4px 9px; padding: 8px; border: 1px solid var(--cc-border-strong); border-radius: 8px; font-size: 12px; overflow-wrap: anywhere; }
+.duck-command-review pre { max-height: 84px; overflow: auto; white-space: pre-wrap; }
+.duck-command-review > div { display: flex; flex-wrap: wrap; gap: 5px; }
 .duck-chat-compose { display: flex; align-items: flex-end; gap: 5px; margin: 3px 9px; padding: 5px; border: 1px solid #3f3f46; border-radius: 8px; background: #18181b; }
 .duck-chat-compose textarea { flex: 1; min-width: 0; resize: none; border: 0; outline: none; padding: 2px; background: transparent; font-size: 12px; line-height: 1.5; }
 .duck-send, .duck-stop { display: grid; place-items: center; padding: 5px; border-radius: 5px; background: #2563eb; color: white; font-size: 12px; }
@@ -173,6 +176,9 @@ button:focus-visible { outline: 2px solid #60a5fa; outline-offset: 2px; }
 .ai-stop-button:hover { background: #b91c1c; }
 .ai-interrupt { margin: 0 9px 9px auto; }
 .ai-interrupt span { width: 8px; height: 8px; border-radius: 1px; background: currentColor; }
+.native-live-activity { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; align-items: start; }
+.native-live-activity > .ai-interrupt { margin: 0; }
+.native-current-action { grid-column: 1 / -1; padding-inline: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--cc-text-muted); }
 .ai-streaming-response { min-height: 42px; }
 .ai-streaming-caret { display: inline-block; width: 6px; height: 14px; margin-left: 3px; background: #93c5fd; vertical-align: -2px; animation: ai-streaming-blink .8s step-end infinite; }
 @keyframes ai-streaming-blink { 50% { opacity: 0; } }
@@ -1009,6 +1015,12 @@ html[data-window-hidden="true"] *, html[data-window-hidden="true"] *::before, ht
 .cc-agent :where(article, textarea[aria-label="Native agent prompt"]) { font-size: 13px; line-height: 1.55; }
 .cc-attachment { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .cc-attachment input[type="file"] { max-width: 100%; }
+.native-attachment-menu { position: relative; }
+.native-attachment-options:not([hidden]) { position: absolute; z-index: 5; inset-inline-start: 0; bottom: calc(100% + 6px); display: grid; gap: 6px; width: min(290px, 100%); padding: 10px; border: 1px solid var(--cc-border); border-radius: 10px; background: var(--cc-bg-elevated); color: var(--cc-text); }
+.native-attachment-options small { color: var(--cc-text-muted); }
+.native-attachment-chip { display: inline-flex; min-width: 0; max-width: 210px; align-items: center; gap: 5px; padding: 2px 7px; border: 1px solid var(--cc-border); border-radius: 14px; }
+.native-attachment-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.native-attachment-chip > button { padding: 3px; }
 .cc-attachment input::file-selector-button {
   margin-inline-end: 8px;
   padding: 5px 9px;
@@ -1079,3 +1091,111 @@ html[data-window-hidden="true"] *, html[data-window-hidden="true"] *::before, ht
 }
 .native-ssh-dialog .native-ssh-remember input { width: auto; }
 .native-ssh-dialog summary { cursor: pointer; }
+/* Native chat keeps the draft and actions outside the conversation scrollport. */
+.native-chat-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.native-chat-scroll > * { flex-shrink: 0; }
+.native-past-activity { padding: 8px 12px; border: 1px solid var(--cc-border); border-radius: 8px; }
+.native-past-activity > summary { cursor: pointer; }
+.native-past-activity > div { margin-block-start: 8px; }
+.native-past-activity small { color: var(--cc-text-muted); overflow-wrap: anywhere; }
+[aria-label="Saved task activity"] .ai-activity {
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+[aria-label="Saved task activity"] .ai-activity > summary {
+  min-height: 28px;
+  grid-template-columns: 7px auto auto;
+  gap: 8px;
+  padding: 4px 0;
+}
+[aria-label="Saved task activity"] .ai-activity[open] {
+  width: min(100%, 720px);
+}
+.native-chat-scroll article, .native-chat-scroll [role="alert"], .native-chat-footer pre {
+  overflow-wrap: anywhere;
+}
+.native-chat-footer { flex: 0 0 auto; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.native-chat-footer > .cc-approval { max-height: min(30vh, 240px); overflow: auto; }
+.native-chat-composer {
+  container-type: inline-size;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--cc-border-strong);
+  border-radius: 12px;
+  background: var(--cc-bg-surface);
+}
+.native-chat-draft {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 40px;
+  max-height: min(24vh, 168px);
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--cc-bg-base);
+  color: var(--cc-text);
+  resize: none;
+  overflow-y: auto;
+}
+@supports (field-sizing: content) {
+  textarea.native-chat-draft { field-sizing: content; }
+}
+.native-composer-toolbar, .native-composer-run, .native-composer-shortcuts {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+}
+.native-composer-toolbar .cc-btn { min-height: 32px; padding-block: 4px; white-space: nowrap; }
+.native-composer-toolbar { flex-wrap: wrap; }
+.native-composer-toolbar .native-composer-trigger { display: flex; gap: 8px; min-width: 0; }
+.native-composer-trigger > span:first-child { overflow: hidden; text-overflow: ellipsis; }
+.native-composer-model { max-width: 168px; }
+.native-composer-agent { max-width: 144px; }
+.native-composer-send, .native-composer-run { margin-inline-start: auto; flex-shrink: 0; max-width: 100%; }
+.native-composer-toolbar .native-composer-send { white-space: normal; overflow-wrap: anywhere; }
+.native-composer-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; max-height: 72px; overflow: auto; }
+.native-composer-chips:empty { display: none; }
+.native-composer-options:not([hidden]) {
+  position: absolute;
+  z-index: 8;
+  inset-inline-start: 0;
+  bottom: calc(100% + 8px);
+  display: grid;
+  gap: 8px;
+  width: min(100%, 400px);
+  max-height: min(52vh, 360px);
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--cc-border-strong);
+  border-radius: 12px;
+  background: var(--cc-bg-elevated);
+}
+.native-composer-options select { display: block; width: 100%; max-width: 100%; }
+.native-composer-options [data-compact-section] { padding: 0; border: 0; }
+.native-composer-options [data-compact-section] > summary,
+.native-composer-options [data-compact-section="agent"] .native-skill-choices,
+.native-composer-options [data-compact-section="skills"] .native-agent-choice { display: none; }
+.native-composer-options .native-overflow-controls { display: none; }
+.native-composer-toolbar .native-attachment-options { width: min(288px, 70cqw); }
+@container (max-width: 640px) {
+  .native-composer-toolbar :is(.native-composer-agent, .native-composer-skills, .native-composer-plan) { display: none; }
+  .native-composer-options .native-overflow-controls { display: flex; margin-block-end: 8px; }
+}
+@container (max-width: 360px) {
+  .native-composer-toolbar { gap: 4px; }
+  .native-composer-toolbar .native-composer-model { max-width: 88px; }
+}

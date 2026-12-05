@@ -88,7 +88,7 @@ function loadTheme() {
   } catch { return 'current'; }
 }
 
-export default function CloudCodeIDE({ native = null } = {}) {
+export default function CloudCodeIDE({ native = null, approvalReview = null } = {}) {
   const windowVisible = useWindowVisible();
 
   const [user, setUser] = useState(null);
@@ -224,7 +224,7 @@ export default function CloudCodeIDE({ native = null } = {}) {
     catch { setLayoutNotice('Workspace list changed for this session; browser storage is unavailable.'); }
   };
   const switchWorkspace = workspace => {
-    if (native && workspace.id !== activeWorkspaceId && editorContent !== loadedNativeEditor.current.content && !window.confirm('Discard the current unsaved edit and switch workspace?')) return;
+    if (native && workspace.id !== activeWorkspaceId && editorContent !== loadedNativeEditor.current.content && !window.confirm('Discard the current unsaved edit and switch workspace?')) return false;
     setLocalWorkspace(workspace.id);
     setActiveWorkspaceId(workspace.id);
     setActiveFileId(null);
@@ -233,14 +233,45 @@ export default function CloudCodeIDE({ native = null } = {}) {
     }
     try { appStorage.setItem('cloudcode-active-workspace', workspace.id); }
     catch { setLayoutNotice('Workspace selected for this session; browser storage is unavailable.'); }
+    return true;
   };
-  const openWorkspaceDialog = kind => {
-    if (kind === 'ssh') {
-      const connection = connections.find(item => item.id === activeConnectionId);
+  const localWorkspaces = native ? workspaces.filter(workspace => workspace.kind !== 'ssh'
+    && !globalThis.cloudCodeDesktop?.remoteWorkspace?.(workspace.id)) : [];
+  const moveDraftToLocalWorkspace = async (workspaceId, text, providerId) => {
+    const workspace = localWorkspaces.find(item => item.id === workspaceId);
+    if (!workspace) throw new Error('That local workspace is no longer available.');
+    const chats = await globalThis.cloudCodeDesktop.listChats(workspaceId);
+    if (renameWorkspaceIdentity.current !== activeWorkspaceId || !switchWorkspace(workspace)) return;
+    const chatId = loadActiveChat(workspaceId, chats);
+    setActiveChatId(chatId);
+    if (text.trim()) setRepositoryChatDraft({ workspaceId, chatId, text, providerId });
+    changeWorkspaceView('chat');
+  };
+  const navigateToApproval = useRef(null);
+  navigateToApproval.current = review => {
+    if (review.expiresAt <= Date.now()) return;
+    const workspace = workspaces.find(item => item.id === review.workspaceId);
+    if (!workspace) { setLayoutNotice('The workspace for this approval is no longer available.'); return; }
+    if (workspace.id !== activeWorkspaceId && !switchWorkspace(workspace)) return;
+    setEditingChat(null);
+    if (review.chatId) {
+      setActiveChatId(review.chatId);
+      appStorage.setItem(`cloudcode-active-chat-${workspace.id}`, review.chatId);
+    }
+    changeWorkspaceView('chat');
+    setPanelVisible('assistant', true);
+  };
+  useEffect(() => {
+    if (approvalReview) navigateToApproval.current(approvalReview);
+  }, [approvalReview]);
+  const openWorkspaceDialog = (kind, hostId = activeConnectionId, remotePath = '~/project') => {
+    if (kind === 'ssh' && !native) {
+      const connection = connections.find(item => item.id === hostId && item.enabled);
       if (!connection) { setLayoutNotice('Select an SSH host before creating its workspace.'); return; }
     }
     setLayoutNotice('');
-    setWorkspaceDraft({ kind, name: kind === 'ssh' ? 'Remote project' : 'New project', path: kind === 'ssh' ? '~/project' : '' });
+    if (kind === 'ssh') setActiveConnectionId(hostId);
+    setWorkspaceDraft({ kind, host: kind === 'ssh' ? hostId : '', name: kind === 'ssh' ? 'Remote project' : 'New project', path: kind === 'ssh' ? (native && remotePath === '~/project' ? '' : remotePath) : '' });
   };
   const chooseWorkspaceFolder = async () => {
     try {
@@ -250,7 +281,7 @@ export default function CloudCodeIDE({ native = null } = {}) {
   };
   const createWorkspace = async event => {
     event.preventDefault();
-    if (!workspaceDraft) return;
+    if (!workspaceDraft || sshBusy) return;
     const name = workspaceDraft.name.trim();
     if (!name) { setLayoutNotice('Enter a workspace name.'); return; }
     let host = '', workspacePath = workspaceDraft.path.trim();
@@ -258,22 +289,32 @@ export default function CloudCodeIDE({ native = null } = {}) {
       setLayoutNotice(`Enter a valid ${workspaceDraft.kind === 'ssh' ? 'remote' : 'local'} folder path.`);
       return;
     }
-    if (workspaceDraft.kind === 'ssh') {
-      const connection = connections.find(item => item.id === activeConnectionId);
+    if (workspaceDraft.kind === 'ssh' && !native) {
+      const connection = connections.find(item => item.id === workspaceDraft.host && item.enabled);
       if (!connection) { setWorkspaceDraft(null); setLayoutNotice('Select an SSH host before creating its workspace.'); return; }
       host = connection.id;
     }
     let workspace = { id: crypto.randomUUID(), name: name.slice(0, 48), kind: workspaceDraft.kind, host, path: workspacePath };
     const previous = workspaces;
     if (native) {
-      try { workspace = await globalThis.cloudCodeDesktop.createWorkspace(name, workspacePath); }
-      catch (error) { setLayoutNotice(error.message); return; }
+      setSshBusy(true);
+      setLayoutNotice('');
+      try {
+        workspace = workspaceDraft.kind === 'ssh'
+          ? await globalThis.cloudCodeDesktop.createSshWorkspace(name, workspaceDraft.host.trim(), workspacePath)
+          : await globalThis.cloudCodeDesktop.createWorkspace(name, workspacePath);
+      } catch (error) {
+        setWorkspaceDraft(current => current ? { ...current, error: error.message || String(error) } : current);
+        return;
+      } finally {
+        setSshBusy(false);
+      }
     }
     persistWorkspaces([...previous.filter(item => item.id !== workspace.id), workspace]);
     setWorkspaceDraft(null);
-    if (workspace.kind === 'local') {
+    if (native || workspace.kind === 'local') {
       switchWorkspace(workspace);
-      setLayoutNotice('Local workspace created.');
+      setLayoutNotice(workspace.kind === 'ssh' ? 'SSH workspace created.' : 'Local workspace created.');
       return;
     }
     setActiveConnectionId(workspace.host);
@@ -325,20 +366,23 @@ export default function CloudCodeIDE({ native = null } = {}) {
     if (!workspace || workspace.id === 'default') return;
     if (native && workspace.id === activeWorkspaceId && editorContent !== loadedNativeEditor.current.content) { setLayoutNotice('Save the current edit before removing its workspace.'); return; }
     const remoteNote = workspace.kind === 'ssh' ? ' You will choose separately whether to delete its remote folder.' : '';
-    if (!window.confirm(`Permanently delete the CloudCode workspace “${workspace.name}” and its saved chat history?${remoteNote}`)) return;
+    if (!native && !window.confirm(`Permanently delete the CloudCode workspace “${workspace.name}” and its saved chat history?${remoteNote}`)) return;
     try {
-      if (workspace.kind === 'ssh' && window.confirm(`Also permanently delete the remote folder “${workspace.path}” on ${workspace.host}? Choose Cancel to keep the server files.`)) {
+      if (!native && workspace.kind === 'ssh' && window.confirm(`Also permanently delete the remote folder “${workspace.path}” on ${workspace.host}? Choose Cancel to keep the server files.`)) {
         if (!globalThis.cloudCodeDesktop?.deleteRemoteWorkspace) throw new Error('Remote deletion requires the installed CloudCode desktop app.');
         await globalThis.cloudCodeDesktop.deleteRemoteWorkspace(workspace.id);
       }
-      if (globalThis.cloudCodeDesktop?.deleteWorkspace) await globalThis.cloudCodeDesktop.deleteWorkspace(workspace.id);
+      if (globalThis.cloudCodeDesktop?.deleteWorkspace) {
+        const removed = await globalThis.cloudCodeDesktop.deleteWorkspace(workspace.id);
+        if (removed === false) return;
+      }
       else appStorage.removeItem(`cloudcode-chat-workspace-${workspace.id}`);
       deleteLocalWorkspace(workspace.id);
       const next = workspaces.filter(item => item.id !== workspace.id);
       persistWorkspaces(next);
       if (activeWorkspaceId === workspace.id) switchWorkspace(next.find(item => item.id === 'default') || next[0]);
-      setLayoutNotice(`Workspace deleted: ${workspace.name}.`);
-    } catch (error) { setLayoutNotice(`Could not delete workspace: ${error.message}`); }
+      setLayoutNotice(`Workspace removed: ${workspace.name}.`);
+    } catch (error) { setLayoutNotice(`Could not remove workspace: ${error.message || String(error)}`); }
   };
 
   const copyWorkspaceToServer = async workspace => {
@@ -615,7 +659,6 @@ export default function CloudCodeIDE({ native = null } = {}) {
         try {
           const result = await globalThis.cloudCodeDesktop.listWorkspaceFiles(activeWorkspaceId);
           if (cancelled) return;
-          if (result.truncated) setLayoutNotice('Explorer is showing the first 5,000 workspace entries. Narrow the workspace root for a smaller project view.');
           const entries = (result.entries || []).map(entry => ({ id: `workspace:${entry.path}`, name: entry.path, path: entry.path, type: entry.type, size: entry.size, content: '', workspaceBacked: true }));
           setFiles(current => { const previous = new Map(current.map(item => [item.path, item.content])); return entries.map(entry => ({ ...entry, content: previous.get(entry.path) || '' })); });
         } catch (error) {
@@ -1099,7 +1142,9 @@ export default function CloudCodeIDE({ native = null } = {}) {
   };
 
   const visibleIds = panelIds.filter(id => !hiddenPanels.includes(id));
-  const connectedWorkspaceLabel = terminalSshAlias
+  const connectedWorkspaceLabel = native
+    ? (activeWorkspace.kind === 'ssh' ? `SSH: ${activeWorkspace.host}` : 'Local')
+    : terminalSshAlias
     ? `SSH: ${connections.find(connection => connection.id === terminalSshAlias)?.name || terminalSshAlias}`
     : connectedHosts.length
     ? (activeWorkspace.kind === 'ssh' && connectedHosts.includes(activeWorkspace.host) ? `SSH: ${activeWorkspace.name}` : `SSH: ${connectedHosts.join(', ')}`)
@@ -1179,10 +1224,10 @@ export default function CloudCodeIDE({ native = null } = {}) {
         <button type="button" className="cc-btn cc-btn-ghost" aria-label="Open settings" onClick={() => native ? native.settings(activeWorkspaceId) : setShowSettingsPanel(true)}><Settings2 /><span>Settings</span></button>
       </div>
     <div className={`workspace-grid ${isFileDragActive ? 'file-drag-active' : ''}`}
-      onDragEnter={event => { if (event.dataTransfer?.types?.includes('Files')) { event.preventDefault(); setIsFileDragActive(!event.target.closest('.ai-composer')); } }}
+      onDragEnter={event => { if (event.dataTransfer?.types?.includes('Files')) { event.preventDefault(); setIsFileDragActive(!event.target.closest('.ai-composer, [data-native-attachment-drop]')); } }}
       onDragOver={event => { if (event.dataTransfer?.types?.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; } }}
       onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget)) setIsFileDragActive(false); }}
-      onDrop={event => { if (event.target.closest('.ai-composer')) { event.preventDefault(); setIsFileDragActive(false); return; } void importDroppedFiles(event); }}
+      onDrop={event => { if (event.target.closest('.ai-composer, [data-native-attachment-drop]')) { event.preventDefault(); setIsFileDragActive(false); return; } void importDroppedFiles(event); }}
       style={{
       gridTemplateAreas: gridAreas,
       gridTemplateColumns: gridColumns,
@@ -1214,7 +1259,7 @@ export default function CloudCodeIDE({ native = null } = {}) {
               <div className="workspace-heading"><div className="flex items-center space-x-1"><Folder className="w-4 h-4" /><span>Workspaces</span></div><span className={connectedHosts.length || terminalSshAlias ? 'workspace-mode remote' : 'workspace-mode'}>{connectedWorkspaceLabel}</span></div>
               <div className="flex items-center gap-2">
                 <button onClick={() => openWorkspaceDialog('local')} title="New local workspace" aria-label="New local workspace"><FolderPlus className="w-4 h-4" /></button>
-                <button disabled={Boolean(native)} onClick={() => openWorkspaceDialog('ssh')} title="New workspace under selected SSH host" aria-label="New SSH workspace"><Server className="w-4 h-4" /></button>
+                <button onClick={() => openWorkspaceDialog('ssh', activeConnectionId || '')} title="New workspace under selected SSH host" aria-label="New SSH workspace"><Server className="w-4 h-4" /></button>
               </div>
             </div>
             <div className="space-y-1 pb-2">
@@ -1258,18 +1303,19 @@ export default function CloudCodeIDE({ native = null } = {}) {
                       <span className="truncate">{conn.name}{!native && !conn.enabled ? ' (locked)' : ''}</span>
                       {connectedHosts.includes(conn.id) && <span className="ssh-connected-dot" title="Connection kept open">Connected</span>}
                     </div>
-                    {activeConnectionId === conn.id && conn.enabled && <div className="ssh-host-actions">
-                      {connectedHosts.includes(conn.id) || terminalSshAlias === conn.id
+                    {(native || activeConnectionId === conn.id) && (native || conn.enabled) && <div className="ssh-host-actions">
+                      {!native && (connectedHosts.includes(conn.id) || terminalSshAlias === conn.id
                         ? <button onClick={() => disconnectSsh(conn.id)} disabled={sshBusy}>Disconnect</button>
-                        : <button onClick={() => connectSsh(conn.id)} disabled={sshBusy}>Connect</button>}
-                      <button onClick={() => openCloudCodeWindow(conn.id)} disabled={!globalThis.cloudCodeDesktop?.openWindow}>Open in new window</button>
+                        : <button onClick={() => connectSsh(conn.id)} disabled={sshBusy}>Connect</button>)}
+                      <button onClick={() => openWorkspaceDialog('ssh', conn.id)} disabled={sshBusy} title={`Create a workspace on ${conn.name}`}>New workspace</button>
+                      {!native && <button onClick={() => openCloudCodeWindow(conn.id)} disabled={!globalThis.cloudCodeDesktop?.openWindow}>Open in new window</button>}
                     </div>}
                     {workspaces.filter(workspace => workspace.kind === 'ssh' && workspace.host === conn.id).map(workspace => <React.Fragment key={workspace.id}><div className="workspace-entry-row">
                       <button onClick={() => switchWorkspace(workspace)} className={`workspace-entry remote ${activeWorkspaceId === workspace.id ? 'active' : ''}`} title={`${workspace.name}: ${workspace.path}`}>
                         <Folder className="w-3.5 h-3.5" /><span className="truncate">{workspace.name} · {workspace.path}</span>
                       </button>
                       <button className="workspace-rename" onClick={() => setRenameWorkspaceDraft({ id: workspace.id, name: workspace.name })} title={`Rename ${workspace.name}`} aria-label={`Rename ${workspace.name}`}><Pencil /></button>
-                      <button className="workspace-delete" onClick={() => void deleteWorkspace(workspace)} title={`Delete ${workspace.name}`} aria-label={`Delete ${workspace.name}`}><Trash2 /></button>
+                      <button className="workspace-delete" onClick={() => void deleteWorkspace(workspace)} title={`Remove ${workspace.name}`} aria-label={`Remove ${workspace.name}`}><Trash2 /></button>
                     </div>{workspaceChatList(workspace)}</React.Fragment>)}
                   </React.Fragment>
                 ))}
@@ -1364,7 +1410,7 @@ export default function CloudCodeIDE({ native = null } = {}) {
           </div>}
 
           {/* Textarea Editor */}
-          {workspaceView === 'source' ? native ? (repositoryTab === 'changes' ? native.source : native.repositories)({ workspaceId: activeWorkspaceId, onDiscuss: text => { setRepositoryChatDraft({ workspaceId: activeWorkspaceId, chatId: activeChatId, text }); changeWorkspaceView('chat'); }, onRemoved: id => { persistWorkspaces(workspaces.filter(item => item.id !== id)); if (activeWorkspaceId === id) { const parent = workspaces.find(item => item.id !== id); if (parent) switchWorkspace(parent); } }, onOpened: async value => { const workspace = await globalThis.cloudCodeDesktop.registerRepositoryWorkspace(value); persistWorkspaces([...workspaces.filter(item => item.id !== workspace.id), workspace]); switchWorkspace(workspace); changeWorkspaceView(workspace.kind === 'ssh' ? 'chat' : 'code'); } }) : <RepositoryPanel workspaceId={activeWorkspaceId} initialView={repositoryTab} onWorkIssue={workOnIssue} onConnections={connection => { window.dispatchEvent(new CustomEvent('cloudcode-open-git-connections', { detail: connection })); setShowSettingsPanel(true); }} onClone={repo => { openCloneDialog(); if (activeWorkspace?.path) setCloneDraft({ url: repo.url, branch: repo.branch, directory: repo.name.split('/').pop(), repository: repo.name, host: repo.host, provider: repo.provider, profile: repo.profile || 'Default', issue: repo.issue }); }} /> : activeFileId ? (
+          {workspaceView === 'source' ? native ? (repositoryTab === 'changes' ? native.source : native.repositories)({ workspaceId: activeWorkspaceId, onDiscuss: (text, providerId) => { setRepositoryChatDraft({ workspaceId: activeWorkspaceId, chatId: activeChatId, text, providerId }); changeWorkspaceView('chat'); }, onRemoved: id => { persistWorkspaces(workspaces.filter(item => item.id !== id)); if (activeWorkspaceId === id) { const parent = workspaces.find(item => item.id !== id); if (parent) switchWorkspace(parent); } }, onOpened: async value => { const workspace = await globalThis.cloudCodeDesktop.registerRepositoryWorkspace(value); persistWorkspaces([...workspaces.filter(item => item.id !== workspace.id), workspace]); switchWorkspace(workspace); changeWorkspaceView(workspace.kind === 'ssh' ? 'chat' : 'code'); } }) : <RepositoryPanel workspaceId={activeWorkspaceId} initialView={repositoryTab} onWorkIssue={workOnIssue} onConnections={connection => { window.dispatchEvent(new CustomEvent('cloudcode-open-git-connections', { detail: connection })); setShowSettingsPanel(true); }} onClone={repo => { openCloneDialog(); if (activeWorkspace?.path) setCloneDraft({ url: repo.url, branch: repo.branch, directory: repo.name.split('/').pop(), repository: repo.name, host: repo.host, provider: repo.provider, profile: repo.profile || 'Default', issue: repo.issue }); }} /> : activeFileId ? (
             <textarea
               ref={restoreEditorScroll}
               onScroll={event => editorScrollPositions.current.set(`${activeWorkspaceId}:${activeFileId}`, event.currentTarget.scrollTop)}
@@ -1448,7 +1494,7 @@ export default function CloudCodeIDE({ native = null } = {}) {
           {panelControls('assistant', 'AI Assistant')}
         </div>
 
-        {native ? native.assistant({ theme, openSshSetup: sshSetupWorkspace === activeWorkspaceId, onSshSetupOpened: () => setSshSetupWorkspace(null), workspaceId: activeWorkspaceId, workspaceName: activeWorkspace.name, chatId: activeChatId, repositoryDraft: repositoryChatDraft?.workspaceId === activeWorkspaceId && repositoryChatDraft?.chatId === activeChatId ? repositoryChatDraft : undefined, onDraftConsumed: () => setRepositoryChatDraft(null) }) : <Suspense fallback={<p role="status">Loading chat…</p>}><OllamaPanel key={`${activeWorkspaceId}:${activeChatId}`} workspaceId={activeWorkspaceId} workspaceName={activeWorkspace.name} chatId={activeChatId} onModelSelection={setTaskModel}
+        {native ? native.assistant({ theme, openSshSetup: sshSetupWorkspace === activeWorkspaceId, onSshSetupOpened: () => setSshSetupWorkspace(null), onCreateSshWorkspace: target => openWorkspaceDialog('ssh', target.alias, target.root), localWorkspaces, onUseLocalWorkspace: moveDraftToLocalWorkspace, workspaceId: activeWorkspaceId, workspaceName: activeWorkspace.name, chatId: activeChatId, approvalReview: approvalReview?.workspaceId === activeWorkspaceId && (!approvalReview.chatId || approvalReview.chatId === activeChatId) ? approvalReview : undefined, repositoryDraft: repositoryChatDraft?.workspaceId === activeWorkspaceId && repositoryChatDraft?.chatId === activeChatId ? repositoryChatDraft : undefined, onDraftConsumed: () => setRepositoryChatDraft(null) }) : <Suspense fallback={<p role="status">Loading chat…</p>}><OllamaPanel key={`${activeWorkspaceId}:${activeChatId}`} workspaceId={activeWorkspaceId} workspaceName={activeWorkspace.name} chatId={activeChatId} onModelSelection={setTaskModel}
           chatTitle={workspaceChats.find(chat => chat.id === activeChatId)?.title || 'New chat'} editingTitle={editingChat === `header:${activeChatId}`} onEditTitle={() => setEditingChat(`header:${activeChatId}`)} onCancelTitle={() => setEditingChat(null)} onRenameTitle={title => renameChat(workspaceChats.find(chat => chat.id === activeChatId), title)}
           fileName={files.find(file => file.id === activeFileId)?.name} editorContent={editorContent}
           terminalContext={terminalContext}
@@ -1458,14 +1504,14 @@ export default function CloudCodeIDE({ native = null } = {}) {
 
       {isFileDragActive && <div className="file-drop-overlay" aria-hidden="true"><strong>Drop files into {activeWorkspace.name}</strong><span>Text files are copied into this workspace.</span></div>}
 
-      {workspaceDraft && <div className="consult-overlay" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) setWorkspaceDraft(null); }}>
-        <form className="workspace-dialog" role="dialog" aria-modal="true" aria-labelledby="workspace-dialog-title" onSubmit={createWorkspace} onKeyDown={event => { if (event.key === 'Escape') setWorkspaceDraft(null); }}>
+      {workspaceDraft && <div className="consult-overlay" role="presentation" onMouseDown={event => { if (!sshBusy && event.target === event.currentTarget) setWorkspaceDraft(null); }}>
+        <form className="workspace-dialog" role="dialog" aria-modal="true" aria-labelledby="workspace-dialog-title" onSubmit={createWorkspace} onKeyDown={event => { if (!sshBusy && event.key === 'Escape') setWorkspaceDraft(null); }}>
           <div className="workspace-dialog-header">
             <div>
               <h2 id="workspace-dialog-title">Create {workspaceDraft.kind === 'ssh' ? 'SSH' : 'local'} workspace</h2>
               <p>{workspaceDraft.kind === 'ssh' ? 'Save a project path under the selected SSH host.' : 'Create a separate workspace with its own files and chat history.'}</p>
             </div>
-            <button type="button" onClick={() => setWorkspaceDraft(null)} aria-label="Close workspace form">Close</button>
+            <button type="button" disabled={sshBusy} onClick={() => setWorkspaceDraft(null)} aria-label="Close workspace form">Close</button>
           </div>
           <div className="workspace-dialog-fields">
             <label>
@@ -1475,13 +1521,13 @@ export default function CloudCodeIDE({ native = null } = {}) {
             {workspaceDraft.kind === 'ssh' && <>
               <label>
                 SSH host
-                <input readOnly value={connections.find(item => item.id === activeConnectionId)?.name || activeConnectionId || ''} />
+              <input required readOnly={!native} disabled={sshBusy} maxLength={128} value={workspaceDraft.host} onChange={event => setWorkspaceDraft({ ...workspaceDraft, host: event.target.value })} />
               </label>
               <label>
                 Remote folder path
-                <input required maxLength={512} value={workspaceDraft.path} onChange={event => setWorkspaceDraft({ ...workspaceDraft, path: event.target.value })} placeholder="~/project" />
+                <input required maxLength={512} value={workspaceDraft.path} onChange={event => setWorkspaceDraft({ ...workspaceDraft, path: event.target.value })} placeholder={native ? "/home/user/project" : "~/project"} />
               </label>
-              <p className="workspace-safety-note">CloudCode will connect to this host and create the folder if it does not exist.</p>
+              <p className="workspace-safety-note">{native ? 'Choose an existing folder on the SSH host.' : 'CloudCode will connect to this host and create the folder if it does not exist.'}</p>
             </>}
             {workspaceDraft.kind === 'local' && <label>
               Local folder
@@ -1491,9 +1537,10 @@ export default function CloudCodeIDE({ native = null } = {}) {
               </div>
             </label>}
           </div>
+          {workspaceDraft.error && <p role="alert">{workspaceDraft.error}</p>}
           <div className="workspace-dialog-actions">
-            <button type="button" onClick={() => setWorkspaceDraft(null)}>Cancel</button>
-            <button type="submit" disabled={sshBusy || !workspaceDraft.name.trim() || !workspaceDraft.path.trim()}>{workspaceDraft.kind === 'ssh' && sshBusy ? 'Connecting…' : 'Create workspace'}</button>
+            <button type="button" disabled={sshBusy} onClick={() => setWorkspaceDraft(null)}>Cancel</button>
+            <button type="submit" disabled={sshBusy || !workspaceDraft.name.trim() || !workspaceDraft.path.trim() || (native && workspaceDraft.kind === 'ssh' && !workspaceDraft.host.trim())}>{workspaceDraft.kind === 'ssh' && sshBusy ? 'Connecting…' : 'Create workspace'}</button>
           </div>
         </form>
       </div>}

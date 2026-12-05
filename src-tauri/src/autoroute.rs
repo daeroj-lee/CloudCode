@@ -144,6 +144,24 @@ pub enum Role {
     Worker,
     Expert,
 }
+
+pub const UNITY_PROVIDER_ID: Uuid = Uuid::from_u128(0xc10dc0de_0000_4000_8000_000000000001);
+pub const UNITY_OFFLINE_PROVIDER_ID: Uuid = Uuid::from_u128(0xc10dc0de_0000_4000_8000_000000000002);
+
+pub fn unity_provider(id: Uuid) -> Option<Provider> {
+    let (name, model) = match id {
+        UNITY_PROVIDER_ID => ("Unity", "auto/coding"),
+        UNITY_OFFLINE_PROVIDER_ID => ("Unity Offline", "auto/offline"),
+        _ => return None,
+    };
+    Some(Provider {
+        id,
+        name: name.into(),
+        kind: "autoroute".into(),
+        base_url: String::new(),
+        model: model.into(),
+    })
+}
 #[derive(Default)]
 struct Health {
     verified: HashMap<String, Instant>,

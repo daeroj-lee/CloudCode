@@ -1,5 +1,16 @@
 import hashlib,json,os,pathlib,sys,tempfile
 request=json.loads(sys.stdin.buffer.read(13*1024*1024))
+if request['operation']=='check':
+ try:
+  path=pathlib.Path(request['root']).resolve(strict=True)
+  with os.scandir(path): pass
+ except FileNotFoundError: result={'error':'Remote folder does not exist'}
+ except NotADirectoryError: result={'error':'Remote path is not a folder'}
+ except PermissionError: result={'error':'Permission denied for remote folder'}
+ except (OSError,RuntimeError): result={'error':'Could not resolve remote folder'}
+ else: result={'ok':True}
+ print(json.dumps(result,ensure_ascii=False))
+ sys.exit(0)
 root=pathlib.Path(request['root']).resolve(strict=True)
 if not root.is_dir(): raise ValueError('Remote workspace is unavailable')
 relative=request.get('path','')

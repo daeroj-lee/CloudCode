@@ -6,16 +6,33 @@ import sys
 import tempfile
 
 request = json.loads(sys.stdin.buffer.read(300000))
-root = pathlib.Path(request['root']).resolve(strict=True)
+auto_read = request.get('autoRead')
+root_path = pathlib.Path(request['root'])
+root = root_path.resolve(strict=True)
 args = request['args']
 relative = pathlib.PurePosixPath(args['path'])
 if relative.is_absolute() or '..' in relative.parts:
     raise ValueError('Path must be relative to the workspace')
 target = root.joinpath(relative)
-resolved = target.resolve(strict=False)
+resolved = target.resolve(strict=auto_read is not None)
 if resolved != root and root not in resolved.parents:
+    if auto_read is not None:
+        print(json.dumps({'outsideWorkspace': True}))
+        sys.exit(0)
     raise ValueError('Path escapes the workspace')
 operation = request['tool']
+if auto_read is not None:
+    if operation not in ('read_file', 'list_directory'):
+        raise ValueError('Automatic approval is limited to workspace reads')
+    def sensitive(path):
+        for part in path.parts:
+            name = part.lower().rstrip(' .')
+            if name in auto_read['names'] or name.startswith('.env.') or name.endswith(tuple(auto_read['suffixes'])):
+                return True
+        return False
+    if any(sensitive(path) for path in (root_path, relative, resolved)):
+        print(json.dumps({'reviewRequired': True}))
+        sys.exit(0)
 if operation == 'list_directory':
     all_entries = sorted(resolved.iterdir(), key=lambda p: p.name)
     offset = args.get('offset', 0)

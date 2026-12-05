@@ -10,6 +10,7 @@ mod companion;
 mod companion_geometry;
 mod execution;
 mod forge;
+mod forge_review;
 mod git_credential;
 mod git_io;
 mod ide;
@@ -778,36 +779,78 @@ fn main() {
                     const instructions=document.querySelector('[aria-label="Custom skill instructions"]');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(instructions,'Verify actual tool results. NATIVE_SKILL_FIXTURE');instructions.dispatchEvent(new Event('input',{bubbles:true}));await new Promise(r=>setTimeout(r,30));
                     [...agentSettings.querySelectorAll('button')].find(b=>b.textContent==='Add skill').click();
                     for(let i=0;i<100&&!document.querySelector('[aria-label="Use skill fixture-review"]');i++)await new Promise(r=>setTimeout(r,20));
-                    const role=document.querySelector('[aria-label="Agent profile"]');role.value='agency-code-reviewer';role.dispatchEvent(new Event('change',{bubbles:true}));await new Promise(r=>setTimeout(r,30));document.querySelector('[aria-label="Use skill fixture-review"]').click();await new Promise(r=>setTimeout(r,30));agentSettings.open=false;
+                    const role=document.querySelector('[aria-label="Agent profile"]');role.value='agency-code-reviewer';role.dispatchEvent(new Event('change',{bubbles:true}));await new Promise(r=>setTimeout(r,30));document.querySelector('[aria-label="Use skill fixture-review"]').click();await new Promise(r=>setTimeout(r,30));
                     const recovered=document.querySelector('[aria-label="Recovered legacy tasks"]');if(!recovered)throw new Error('Recovered task view missing');recovered.open=true;const recoveredButton=[...recovered.querySelectorAll('button')].find(b=>b.textContent==='Recovered task fixture');if(!recoveredButton)throw new Error('Recovered task missing');recoveredButton.click();for(let i=0;i<100&&!recovered.querySelector('pre');i++)await new Promise(r=>setTimeout(r,20));if(!recovered.querySelector('pre')?.textContent.includes('existing-fixture'))throw new Error('Recovered task evidence missing');recovered.open=false;
                     const prompt = document.querySelector('[aria-label="Native agent prompt"]');
                     if(!prompt?.checkVisibility())throw new Error('Native chat composer is hidden');
+                    const composer=document.querySelector('.native-chat-composer');
+                    const scroller=document.querySelector('.native-chat-scroll');
+                    const toolbar=composer?.querySelector('.native-composer-toolbar');
+                    if(!toolbar||!scroller||scroller.contains(composer))throw Error('Composer should sit outside the conversation scroll area');
+                    const controls=[toolbar.querySelector('.native-attachment-menu button'),...toolbar.querySelectorAll('.native-composer-trigger,.native-composer-send')].filter(b=>b?.checkVisibility());
+                    const row=controls[0].getBoundingClientRect().top;
+                    if(controls.some(b=>Math.abs(b.getBoundingClientRect().top-row)>2))throw Error('Composer controls are not aligned in a single row');
+                    const initialBottom=composer.getBoundingClientRect().bottom;
+                    const overflow=document.createElement('div');overflow.style.height='1400px';scroller.append(overflow);scroller.scrollTop=550;
+                    if(scroller.scrollTop===0||Math.abs(composer.getBoundingClientRect().bottom-initialBottom)>1)throw Error('Composer moved while scrolling history');
+                    overflow.remove();scroller.scrollTop=0;
+                    const modelTrigger=toolbar.querySelector('.native-composer-model');
+                    modelTrigger.click();await new Promise(r=>setTimeout(r,40));
+                    if(modelTrigger.getAttribute('aria-expanded')!=='true'||!document.querySelector('[aria-label="Composer model"]')?.checkVisibility())throw Error('Composer model picker did not open');
+                    document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+                    await new Promise(r=>setTimeout(r,40));
+                    if(document.activeElement!==modelTrigger||modelTrigger.getAttribute('aria-expanded')!=='false')throw Error('Composer menu did not return keyboard focus');
+                    composer.style.maxWidth='400px';await new Promise(r=>setTimeout(r,40));
+                    if(toolbar.querySelector('.native-composer-agent').checkVisibility()||!toolbar.querySelector('.native-composer-send').checkVisibility())throw Error('Narrow composer overflow did not keep send visible');
+                    toolbar.querySelector('.native-composer-more').click();await new Promise(r=>setTimeout(r,40));
+                    if(!document.querySelector('.native-overflow-controls')?.checkVisibility()||!document.querySelector('[aria-label="Resume task"]')?.checkVisibility())throw Error('More did not expose overflow controls and Resume');
+                    document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+                    composer.style.removeProperty('max-width');await new Promise(r=>setTimeout(r,40));
+                    const attach=[...document.querySelectorAll('button')].find(button=>button.textContent.trim()==='Attach');
+                    if(!attach?.checkVisibility()||attach.getAttribute('aria-expanded')!=='false')throw new Error('Attachment menu should start folded');
+                    attach.click();await new Promise(resolve=>setTimeout(resolve,50));
+                    if(attach.getAttribute('aria-expanded')!=='true')throw new Error('Attachment menu did not open');
+                    document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+                    await new Promise(resolve=>setTimeout(resolve,50));
+                    if(attach.getAttribute('aria-expanded')!=='false'||document.activeElement!==attach)throw new Error('Escape did not close attachment menu and restore focus');
                     const imageCanvas=document.createElement('canvas');imageCanvas.width=20;imageCanvas.height=10;imageCanvas.getContext('2d').fillRect(0,0,20,10);
                     const imageBlob=await new Promise(resolve=>imageCanvas.toBlob(resolve,'image/png'));const transfer=new DataTransfer();transfer.items.add(new File([imageBlob],'native-image.png',{type:'image/png'}));
                     const imageInput=document.querySelector('[aria-label="Attach images"]');if(!imageInput)throw new Error('Image attachment picker missing');imageInput.files=transfer.files;imageInput.dispatchEvent(new Event('change',{bubbles:true}));
-                    for(let i=0;i<200&&!document.querySelector('img[alt="native-image.png"]');i++)await new Promise(resolve=>setTimeout(resolve,20));
-                    if(!document.querySelector('img[alt="native-image.png"]'))throw new Error('Image attachment preview missing');
+                    for(let i=0;i<200&&!document.querySelector('[aria-label="Remove image native-image.png"]');i++)await new Promise(resolve=>setTimeout(resolve,20));
+                    if(!document.querySelector('[aria-label="Remove image native-image.png"]'))throw new Error('Image attachment chip missing');
                     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(prompt,'Read example.txt and execute the fixture command'); prompt.dispatchEvent(new Event('input',{bubbles:true}));
                     for (let i=0;i<100 && [...document.querySelectorAll('button')].find(button=>button.textContent==='Send task')?.disabled;i++) await new Promise(resolve=>setTimeout(resolve,20));
                     [...document.querySelectorAll('button')].find(button=>button.textContent==='Send task').click();
-                    let approved=false, runId=''; const heartbeats=new Set();
+                    let approved=false, liveChecked=false, runId=''; const heartbeats=new Set();
                     for (let i=0;i<420;i++) {
                         const heartbeat=[...document.querySelectorAll('[role="alert"]')].map(el=>el.textContent).find(text=>text.startsWith('Waiting on '));
                         if(heartbeat)heartbeats.add(heartbeat);
                         const active = await invoke('runtime_active', { workspaceId });
                         if(active)runId=active.runId;
                         const dialog=document.querySelector('[aria-label="Agent action approval"]');
-                        if (active?.approval && dialog) { if(active.approval.tool!=='execute_command')throw new Error('Unexpected native action'); [...dialog.querySelectorAll('button')].find(button=>button.textContent==='Approve').click(); approved=true; }
+                        if (active?.approval && dialog) {
+                            if(active.approval.tool!=='execute_command')throw new Error('Unexpected native action');
+                            const activity=document.querySelector('.native-live-activity');
+                            const interrupt=activity?.querySelector('[aria-label="Interrupt model generation"]');
+                            if(!interrupt?.checkVisibility()||activity.querySelector('details').open||activity.querySelector('.ai-step'))throw new Error('Live activity should be compact with a visible interrupt');
+                            const review=(await invoke('companion_state')).approvalReview;
+                            if(review?.approvalId!==active.approval.approvalId||review.runId!==runId||review.workspaceId!==workspaceId||'arguments' in review)throw new Error('Companion did not receive the exact pending approval reference');
+                            liveChecked=true;
+                            [...dialog.querySelectorAll('button')].find(button=>button.textContent==='Approve').click(); approved=true;
+                        }
                         if(runId && !active)break;
                         await new Promise(resolve=>setTimeout(resolve,50));
                     }
-                    if(!approved)throw new Error('Native UI approval not observed');
+                    if(!approved||!liveChecked)throw new Error('Native UI approval not observed');
+                    if(prompt.value!=='')throw new Error('Accepted task did not clear the composer');
                     if(__TEST_HEARTBEAT__ && ![5,10].every(seconds=>[...heartbeats].some(text=>text.includes('('+seconds+'s)'))))throw new Error('Native Autoroute did not display both waiting updates: '+[...heartbeats].join(', '));
                     for(let i=0;i<200&&!document.querySelector('[aria-label="Agent response"]')?.textContent.includes('Native tools completed');i++)await new Promise(resolve=>setTimeout(resolve,20));
                     if(!document.querySelector('[aria-label="Agent response"]')?.textContent.includes('Native tools completed'))throw new Error('Native UI response missing');
-                    for(let i=0;i<100&&!document.querySelector('[aria-label="Agent response"] .ai-activity');i++)await new Promise(resolve=>setTimeout(resolve,20));
-                    const timeline=document.querySelector('[aria-label="Agent response"] .ai-activity');if(!timeline||timeline.open||!timeline.textContent.includes('Worked for'))throw new Error('Saved timeline missing or not collapsed');
+                    const savedTimeline=()=>document.querySelector('[aria-label="Conversation history"] [aria-label="Saved task activity"] .ai-activity');
+                    for(let i=0;i<100&&!savedTimeline();i++)await new Promise(resolve=>setTimeout(resolve,20));
+                    const timeline=savedTimeline();if(!timeline||timeline.open||!timeline.textContent.includes('Worked for')||timeline.closest('[aria-label="Saved task activity"]')?.previousElementSibling?.getAttribute('aria-label')!=='Agent response')throw new Error('Saved timeline is not collapsed beside its assistant reply in chat');
                     timeline.querySelector('summary').click();await new Promise(resolve=>setTimeout(resolve,50));if(!timeline.querySelectorAll('.ai-step').length)throw new Error('Saved activity steps cannot be expanded');
+                    if((await invoke('companion_state')).approvalReview)throw new Error('Companion kept a completed approval');
                     const evidence=await invoke('agent_records',{workspaceId,chatId:null});if(!evidence.some(run=>run.activity?.steps.some(step=>step.kind==='tool'&&step.status==='done')))throw new Error('Tool timeline was not persisted');
 
                     const runs = await invoke('agent_records', { workspaceId });
@@ -912,7 +955,7 @@ fn main() {
             let script=script.replace("__LIFECYCLE__",if std::env::args().any(|arg|arg=="--rust-lifecycle"){"true"}else{"false"});
             if let Err(error) = webview.eval(&script) { eprintln!("Native smoke injection failed: {error}"); }
         })
-        .invoke_handler(tauri::generate_handler![bootstrap, select_workspace, set_preference, read_directory, read_file, write_file, list_chats, create_chat, chat_page, append_message, rename_chat, window_action, health_complete, health_failure, runtime_providers, runtime_save_provider, runtime_models, runtime_probe, runtime_autoroute, runtime_cancel_probe, mcp_connections, mcp_save, mcp_connect, mcp_disconnect, mcp_cancel, comfy_state, comfy_settings, comfy_connect, comfy_workflow, comfy_generate, comfy_cancel, comfy_disconnect, comfy_output, companion_settings, companion_publish, companion_state, companion_action, companion_submit, companion_subscribe, native_update_status, native_update_install, native_update_recover, ssh_config_hosts, terminal_open, terminal_write, terminal_resize, terminal_close, agent_start, agent_cancel, agent_steer, agent_approve, agent_records, agent_chat_history, terminal_list, runtime_active, legacy_task_list, legacy_task_get, agent_context_catalog, agent_context_defaults, agent_distill_skill, agent_skill_save, agent_skill_delete, cli_auth_start, cli_auth_state, cli_auth_submit, cli_auth_cancel, cli_auth_open, ide_settings, ide_setting_write, ide_tree, ide_workspace_name, ide_workspace_remove, ide_chat_delete, memory_list, memory_save, memory_delete, forge_connections, forge_save, forge_status, forge_disconnect, forge_read, forge_auth_start, forge_auth_state, forge_auth_cancel, forge_auth_open, forge_open_new_issue, forge_create_request, repository_inspect, repository_clone, repository_clone_cancel, repository_open, repository_source, repository_clone_ssh, repository_rebase_list, repository_rebase_preview, repository_rebase_execute, issue_task_list, issue_task_get, issue_task_create, issue_task_resume, issue_task_cancel, issue_task_approve, issue_task_review, issue_task_diff, issue_task_operation])
+        .invoke_handler(tauri::generate_handler![bootstrap, select_workspace, set_preference, read_directory, read_file, write_file, list_chats, create_chat, chat_page, append_message, rename_chat, window_action, health_complete, health_failure, runtime_providers, runtime_save_provider, runtime_models, runtime_probe, runtime_autoroute, runtime_cancel_probe, mcp_connections, mcp_save, mcp_connect, mcp_disconnect, mcp_cancel, comfy_state, comfy_settings, comfy_connect, comfy_workflow, comfy_generate, comfy_cancel, comfy_disconnect, comfy_output, companion_settings, companion_publish, companion_state, companion_action, companion_submit, companion_subscribe, native_update_status, native_update_install, native_update_recover, ssh_config_hosts, ssh_workspace_create, terminal_open, terminal_write, terminal_resize, terminal_close, agent_start, agent_cancel, agent_steer, agent_approve, agent_records, agent_chat_history, terminal_list, runtime_active, legacy_task_list, legacy_task_get, agent_context_catalog, agent_context_defaults, agent_distill_skill, agent_skill_save, agent_skill_delete, cli_auth_start, cli_auth_state, cli_auth_submit, cli_auth_cancel, cli_auth_open, ide_settings, ide_setting_write, ide_tree, ide_workspace_name, ide_workspace_remove, ide_chat_delete, memory_list, memory_save, memory_delete, forge_connections, forge_save, forge_status, forge_disconnect, forge_read, forge_auth_start, forge_auth_state, forge_auth_cancel, forge_auth_open, forge_open_new_issue, forge_draft, forge_prepare_publish, forge_confirm_publish, forge_confirm_expert, forge_cancel_review, repository_inspect, repository_clone, repository_clone_cancel, repository_open, repository_source, repository_clone_ssh, repository_rebase_list, repository_rebase_preview, repository_rebase_execute, issue_task_list, issue_task_get, issue_task_create, issue_task_resume, issue_task_cancel, issue_task_approve, issue_task_review, issue_task_diff, issue_task_operation])
         .build(tauri::generate_context!())
         .expect("CloudCode Rust preview failed to start")
         .run(|app, event| { if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) { if let Some(state) = app.try_state::<NativeRuntime>() { if let Ok(runtime) = state.inner() { runtime.shutdown(); } } } });

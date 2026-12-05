@@ -13,12 +13,13 @@ export default function DuckCompanion() {
   const [state, setState] = useState(() => pet?.state() || {});
   const [input, setInput] = useState('');
   const [error, setError] = useState('');
+  const [deciding, setDeciding] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [direction, setDirection] = useState('right');
   const [settling, setSettling] = useState(false);
   const [busyAction, setBusyAction] = useState('idle');
   const settleTimer = useRef(null), moveFrame = useRef(null);
-  const drag = useRef(null), sent = useRef(null), end = useRef(null), textarea = useRef(null), passthrough = useRef(true);
+  const drag = useRef(null), end = useRef(null), textarea = useRef(null), passthrough = useRef(true);
   const context = state.context;
   const busy = Boolean(context?.busy || state.pending);
   const isCat = state.settings?.character === 'orange-cat';
@@ -42,18 +43,14 @@ export default function DuckCompanion() {
     const timer = setInterval(() => { index = (index + 1) % busyActions.length; setBusyAction(busyActions[index]); }, busyActionDuration);
     return () => clearInterval(timer);
   }, [busy, isCat, visible]);
-  useEffect(() => {
-    if (!sent.current || busy) return;
-    const completed = sent.current;
-    const found = context?.messages?.some(message => message.role === 'user' && message.content === completed.text);
-    if (found && context?.workspaceId === completed.workspaceId) { setInput(current => current.trim() === completed.text ? '' : current); sent.current = null; }
-  }, [busy, context]);
-  const submit = () => {
+  const submit = async () => {
     try {
       if (!context || busy || !input.trim()) return;
-      pet.submit({ text: input, workspaceId: context.workspaceId });
-      sent.current = { text: input.trim(), workspaceId: context.workspaceId }; setError('');
-    } catch (reason) { setError(reason.message); }
+      const submitted = input;
+      setError('');
+      await pet.submit({ text: submitted, workspaceId: context.workspaceId });
+      setInput(current => current === submitted ? '' : current);
+    } catch (reason) { setError(String(reason)); }
   };
   const mouse = event => {
     const ignore = !drag.current && !event.target.closest('[data-pet-hit]');
@@ -70,7 +67,20 @@ export default function DuckCompanion() {
       clearTimeout(settleTimer.current); settleTimer.current = setTimeout(() => setSettling(false), 320);
     } else { pet.savePosition(); if (!cancelled) pet.expand(!state.expanded); }
   };
-  const status = context?.approval ? 'Approval needed' : busy ? (isCat ? 'Busy…' : 'Working…') : context?.canSend ? 'Ready to chat' : context?.model ? 'Open model settings' : 'Choose a model';
+  const review = state.approvalReview;
+  const commandReview = review?.command && pet?.decideCommand ? review : null;
+  const decideCommand = async approved => {
+    setDeciding(true);
+    setError('');
+    try {
+      await pet.decideCommand(commandReview, approved);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setDeciding(false);
+    }
+  };
+  const status = review ? 'Review approval' : context?.approval ? 'Approval needed' : busy ? (isCat ? 'Busy…' : 'Working…') : context?.canSend ? 'Ready to chat' : context?.model ? 'Open model settings' : 'Choose a model';
   return <div style={{ animationPlayState: visible ? 'running' : 'paused' }} className={`duck-desktop ${isCat ? 'cat-companion' : ''}`} onMouseMove={mouse} onMouseLeave={() => { if (!drag.current) { passthrough.current = true; pet?.passthrough(true); } }}>
     {state.expanded && layout?.chat && <section className="duck-chat" style={{ left: layout.chat.x, top: layout.chat.y, width: layout.chat.width, height: layout.chat.height }} data-side={layout.side} data-pet-hit role="region" aria-label="Desktop companion chat">
       <header><div><strong>{isCat ? 'CloudCode Cat' : 'CloudCode Duck'}</strong><small>{context?.workspaceName || 'Open a workspace'} · {context?.provider || 'No provider'}</small></div>
@@ -89,10 +99,18 @@ export default function DuckCompanion() {
           </div>;
         })}
         {busy && context?.streaming && <div className="duck-message assistant">{context.streaming}</div>}
-        {busy && <p className="duck-working">{context?.approval ? 'Open CloudCode to approve or reject the requested action.' : context?.status || 'Working on your request…'}</p>}
+        {busy && !commandReview && <p className="duck-working">{context?.approval ? 'Open CloudCode to review the requested action.' : context?.status || 'Working on your request…'}</p>}
         <div ref={end} />
       </div>
       {(error || state.error || context?.notice) && <p className="duck-notice" role="status">{error || state.error || context.notice}</p>}
+      {commandReview && <section className="duck-command-review" aria-label="Command approval">
+        <strong>{commandReview.commandTarget}</strong>
+        <pre tabIndex={0}>{commandReview.command}</pre>
+        <div>
+          <button className="cc-btn cc-btn-primary" disabled={deciding} onClick={() => void decideCommand(true)}>Approve command</button>
+          <button className="cc-btn cc-btn-secondary" disabled={deciding} onClick={() => void decideCommand(false)}>Reject</button>
+        </div>
+      </section>}
       {!busy && !context?.canSend && <p className="duck-notice">Open CloudCode to choose or verify a model.</p>}
       <div className="duck-chat-compose"><textarea ref={textarea} aria-label="Message from desktop companion" value={input} disabled={busy} maxLength={8192} spellCheck autoCorrect="on" autoCapitalize="sentences"
         onChange={event => setInput(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); submit(); } }} placeholder="Ask your CloudCode model…" rows={2} />
@@ -129,7 +147,15 @@ export default function DuckCompanion() {
         </svg>}
         </span></span>
       </button>
-      <button className="duck-status" aria-live="polite" onClick={() => pet.expand(true)}>{status}</button>
+      <button className="duck-status" aria-live="polite" onClick={() => {
+        if (commandReview) {
+          setError('');
+          pet.expand(true);
+        } else if (review) {
+          setError('');
+          void pet.reviewApproval(review).catch(reason => { setError(String(reason)); pet.expand(true); });
+        } else pet.expand(true);
+      }}>{status}</button>
     </div>
   </div>;
 }

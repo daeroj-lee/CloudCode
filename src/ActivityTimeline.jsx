@@ -30,11 +30,11 @@ function Step({ step }) {
 
 // Live use: pass steps, state, elapsedMs, open, onToggle, onStop.
 // Saved use: pass record, the activity object stored on an assistant message.
-/** @param {{record?:any,steps?:any[],state?:string,elapsedMs?:number,open?:boolean,onToggle?:function,onStop?:function}} props */
-export default function ActivityTimeline({ record = null, steps: liveSteps = [], state = 'complete', elapsedMs = 0, open = false, onToggle, onStop }) {
+/** @param {{record?:any,steps?:any[],state?:string,elapsedMs?:number,open?:boolean,onToggle?:function,onStop?:function,compact?:boolean}} props */
+export default function ActivityTimeline({ record = null, steps: liveSteps = [], state = 'complete', elapsedMs = 0, open = false, onToggle, onStop, compact = false }) {
   const [expanded,setExpanded]=useState(false);
   const steps = record ? record.steps : liveSteps;
-  if (!steps?.length) return null;
+  if (!steps?.length && !onStop) return null;
   const phase = record ? ({failed:'error',cancelled:'stopped',interrupted:'stopped'}[record.state] || 'complete') : state;
   const duration = formatDuration(record ? record.durationMs : elapsedMs);
   const heading = phase === 'working' ? `Working for ${duration}`
@@ -42,13 +42,20 @@ export default function ActivityTimeline({ record = null, steps: liveSteps = [],
       : phase === 'stopped' ? `Stopped after ${duration}`
         : `Worked for ${duration}`;
   const controlled = !record && typeof onToggle === 'function';
-  return <details className={`ai-activity ${phase}`} open={controlled?open:expanded} onToggle={event=>{if(controlled)onToggle(event.currentTarget.open);else setExpanded(event.currentTarget.open);}}>
+  const shown = controlled ? open : expanded;
+  const current = phase === 'working' && !shown && compact ? steps.findLast(step => step.status === 'running') : null;
+  const interrupt = onStop && <button type="button" className="ai-stop-button ai-interrupt" onClick={onStop} aria-label="Interrupt model generation"><span aria-hidden="true" />Interrupt</button>;
+  const details = <details className={`ai-activity ${phase}`} open={shown} onToggle={event=>{if(controlled)onToggle(event.currentTarget.open);else setExpanded(event.currentTarget.open);}}>
     <summary>
       <span className="ai-activity-indicator" aria-hidden="true" />
       <strong>{heading}</strong>
       <span>{steps.length} {steps.length === 1 ? 'step' : 'steps'}</span>
     </summary>
-    {(controlled?open:expanded)&&<ol className="ai-steps">{steps.map((step, index) => <Step key={step.id || index} step={step} />)}</ol>}
-    {onStop && <button type="button" className="ai-stop-button ai-interrupt" onClick={onStop} aria-label="Interrupt model generation"><span aria-hidden="true" />Interrupt</button>}
+    {shown && <ol className="ai-steps">{steps.map((step, index) => <Step key={step.id || index} step={step} />)}</ol>}
+    {!compact && interrupt}
   </details>;
+  return compact && onStop ? <div className="native-live-activity">
+    {details}{interrupt}
+    {current && <small className="native-current-action" title={current.title}>{current.title}</small>}
+  </div> : details;
 }
