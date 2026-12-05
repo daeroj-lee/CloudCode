@@ -12,6 +12,7 @@ import { recentCompanionMessages } from './native-companion-history';
 import NativeAuthDialog from './NativeAuthDialog';
 import NativeSshSetup, { readSshPreference, sshPreferenceKey, type SshBinding, type SshTarget } from './NativeSshSetup';
 import NativeAutoroute from './NativeAutoroute';
+import NativeWorkflow from './NativeWorkflow';
 import NativeAgentContext from './NativeAgentContext';
 import NativeRecoveredTasks from './NativeRecoveredTasks';
 import AtMentionMenu, { type MentionItem } from "./AtMentionMenu";
@@ -789,6 +790,7 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
         </>}
       </>}
       <div hidden={composerMenu !== 'agent' && composerMenu !== 'skills'}>
+        {composerMenu === 'agent' && <NativeWorkflow key={workspaceId} workspaceId={workspaceId} profiles={profiles} disabled={busy || running} />}
 <NativeAgentContext compactSection={composerMenu === 'skills' ? 'skills' : 'agent'} value={runs.find(item=>item.id===resumeId)?.context||agentContext} changed={setAgentContext} privacyChanged={()=>setReady(false)} disabled={busy||running||Boolean(resumeId)}/>
       </div>
       <div hidden={composerMenu !== 'plan'}>

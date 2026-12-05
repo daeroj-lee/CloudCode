@@ -1,4 +1,20 @@
 #[tauri::command]
+async fn workflow_get(state:tauri::State<'_,NativeRuntime>,workspace_id:String)->Result<crate::workflow::Saved> {
+    let r=runtime(&state)?;let workspace=id(&workspace_id)?;execution::local_root(&r.store,workspace)?;r.workflows.get(workspace)
+}
+#[tauri::command]
+async fn workflow_propose(state:tauri::State<'_,NativeRuntime>,window:tauri::WebviewWindow,workspace_id:String,messages:Vec<crate::workflow::Message>)->Result<crate::workflow::Proposed> {
+    runtime(&state)?.workflow_propose(window.label(),id(&workspace_id)?,messages).await
+}
+#[tauri::command]
+async fn workflow_save(state:tauri::State<'_,NativeRuntime>,workspace_id:String,saved:crate::workflow::Saved)->Result<crate::workflow::Saved> {
+    runtime(&state)?.workflow_save(id(&workspace_id)?,saved)
+}
+#[tauri::command]
+async fn workflow_cancel(state:tauri::State<'_,NativeRuntime>,window:tauri::WebviewWindow,workspace_id:String)->Result<()> {
+    runtime(&state)?.workflows.cancel(window.label(),id(&workspace_id)?);Ok(())
+}
+#[tauri::command]
 async fn runtime_autoroute(
     state: tauri::State<'_, NativeRuntime>,
     config: Option<crate::autoroute::Config>,

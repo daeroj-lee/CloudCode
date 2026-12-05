@@ -21,3 +21,19 @@ Run `pnpm rust:test`, `pnpm typecheck`, `pnpm lint`, `pnpm rust:fmt`, `pnpm rust
 The mock-provider tests cover strict decisions, local allowlists, fallback, specific-model bypass, cancellation, approval before file writes, saved routes, rejected Expert review, and zero Expert requests in offline mode. The isolated UI check covers toggle persistence and preservation of existing Worker, Expert, and privacy settings.
 
 Live model routing quality, cold-start latency, and macOS performance require separate measurements before release. A passing mock test is not a live-model benchmark.
+
+## Talk to the agent
+
+Open **Agent → Talk to the agent** in the workspace composer. Describe which saved model should plan, implement, review and test, and finish. The local first responder returns a proposal or asks for clarification. No provider is hardcoded to a role, and unknown model IDs or changed model bindings are rejected. A connection with multiple possible models must first have the desired exact model saved in its provider settings; CLI defaults are shown explicitly.
+
+Review the proposed team, adjust the connections or correction limit if needed, and choose **Save workflow**. Saving enables it for this workspace. The workflow has its own on/off switch. It applies when the global first responder is enabled and Unity is selected; explicit specific-model selections bypass it. An enabled, reviewed workspace workflow takes precedence over the automatic single-model classifier so its assignments are honored.
+
+The saved loop is **Plan → Implement → Review and test → Finish**. Failed review returns findings to planning, then implementation, then a fresh review. The default allows three correction cycles; two identical consecutive blocking findings or the shared 128-turn budget pause the task. Resume is explicit. Plan Mode stops after planning and never silently switches to Act.
+
+Planning exposes inspection tools. Implementation retains ordinary workspace approvals and the user's configured workspace auto-approval. Review exposes inspection and approved `run_tests`, but no file-editing or general command tool. Checks run with the user's account and can produce build artifacts; this is not OS containment. Review cannot claim a passing edited implementation without actual successful checks during that review stage. Finish can save a local PR draft when requested but has no publishing tool. Publishing remains the existing separate review flow.
+
+Each cloud stage asks before sending the task, same-chat context, workflow instructions and recorded file/tool observations. Rejection, expiry, cancellation and offline/local-only mode stop dispatch. Offline mode does not silently substitute a model. Task records preserve the workflow snapshot, stage, findings and tool results; resumed stages need fresh cloud consent and do not automatically replay previous actions. Changes to workspace defaults affect new tasks only.
+
+Workflow settings are stored separately from `agent-context.json`, credentials and existing chat files, with optimistic revisions and atomic replacement. Workflow conversation proposals do not save settings or run tools. Closing/cancelling a proposal preserves the saved configuration.
+
+Additional checks cover exact-model proposals without saving, stage permissions, cloud rejection/offline blocking, actual edit/test approvals, a failed-test correction loop, premature success rejection, valid cross-model tool history, workspace/revision isolation, and the conversation/review/save controls in an isolated desktop fixture.

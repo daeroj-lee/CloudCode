@@ -373,6 +373,8 @@ pub struct Record {
     reflection_expert_id: Option<Uuid>,
     #[serde(default)]
     reflection_draft: Option<crate::agent_context::Draft>,
+    #[serde(default)]
+    workflow: Option<crate::workflow::Run>,
 }
 
 #[derive(Serialize)]
@@ -458,6 +460,7 @@ impl RunMeta {
 pub struct Runtime {
     run_index: Mutex<HashMap<Uuid, RunMeta>>,
     pub context: crate::agent_context::Service,
+    pub workflows: crate::workflow::Service,
     pub forge: Arc<crate::forge::Forge>,
     pub forge_reviews: crate::forge_review::Reviews,
     pub tasks: Arc<crate::issue_tasks::Tasks>,
@@ -608,6 +611,7 @@ impl Runtime {
         Ok(Self {
             run_index: Mutex::new(run_index),
             context: crate::agent_context::Service::open(store.root())?,
+            workflows: crate::workflow::Service::open(store.root()),
             router: crate::autoroute::Router::open(store.root())?,
             mcp: crate::mcp::Service::open(store.root())?,
             comfy: crate::comfy::Service::open(store.root())?,
@@ -1166,6 +1170,84 @@ impl Runtime {
         );
         Ok(selected)
     }
+    pub async fn workflow_propose(
+        &self,
+        window: &str,
+        workspace: Uuid,
+        messages: Vec<crate::workflow::Message>,
+    ) -> Result<crate::workflow::Proposed> {
+        execution::local_root(&self.store, workspace)?;
+        let saved = self.workflows.get(workspace)?;
+        let profiles = self.providers()?;
+        let config = self.router.config()?;
+        let local=profiles.iter().find(|p|Some(p.id)==config.first_responder_id && crate::autoroute::local(p))
+            .ok_or("Choose a local first responder in Unity settings before starting this conversation.")?;
+        let input = crate::workflow::proposal_messages(&messages, &saved, &profiles)?;
+        let cancel = self.workflows.begin(window, workspace)?;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(90),
+            providers::generate(
+                local,
+                &self.key(local.id)?,
+                &input,
+                json!([]),
+                cancel.clone(),
+                Arc::new(|_| {}),
+                false,
+                self.store.root().to_path_buf(),
+            ),
+        )
+        .await;
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Workflow conversation cancelled; saved settings unchanged.".into());
+        }
+        if self.router.config()? != config
+            || self.workflows.get(workspace)?.revision != saved.revision
+        {
+            return Err("Workflow settings changed. Retry your instructions.".into());
+        }
+        let reply =
+            result.map_err(|_| "Workflow conversation timed out; saved settings unchanged.")??;
+        if !reply.calls.is_empty() || reply.content.len() > 16000 {
+            return Err("The agent must propose a workflow without using tools.".into());
+        }
+        let text = reply
+            .content
+            .trim()
+            .strip_prefix("```json")
+            .and_then(|s| s.strip_suffix("```"))
+            .unwrap_or(reply.content.trim());
+        let proposal:crate::workflow::Proposal=serde_json::from_str(text).map_err(|_|"The agent did not return a valid workflow. Your instructions were kept; retry or clarify the model names.")?;
+        if proposal.message.len() > 4000 {
+            return Err("Workflow explanation exceeds its limit.".into());
+        }
+        if let Some(d) = &proposal.workflow {
+            d.validate(&self.providers()?)?;
+        }
+        Ok(crate::workflow::Proposed {
+            revision: saved.revision,
+            message: proposal.message,
+            workflow: proposal.workflow,
+        })
+    }
+    pub fn workflow_save(
+        &self,
+        workspace: Uuid,
+        saved: crate::workflow::Saved,
+    ) -> Result<crate::workflow::Saved> {
+        let _gate = self.state_gate.lock().map_err(|_| "Task state busy.")?;
+        execution::local_root(&self.store, workspace)?;
+        if self
+            .runs
+            .lock()
+            .map_err(|_| "Task state busy.")?
+            .values()
+            .any(|run| run.workspace == workspace)
+        {
+            return Err("Stop this workspace's active task before changing its workflow.".into());
+        }
+        self.workflows.save(workspace, saved, &self.providers()?)
+    }
     pub fn privacy_changed(&self) {
         self.forge_reviews.invalidate_experts();
         if let Ok(runs) = self.runs.lock() {
@@ -1493,6 +1575,7 @@ impl Runtime {
         Ok(reviews)
     }
     pub fn shutdown(&self) {
+        self.workflows.shutdown();
         self.forge_reviews.invalidate_experts();
         if let Ok(probes) = self.probes.lock() {
             for cancel in probes.values() {
@@ -1656,6 +1739,11 @@ impl Runtime {
                 return Err("This task completed. Start a new task instead.".into());
             }
             let mut old = old;
+            if let Some(flow) = old.workflow.as_mut() {
+                flow.turns = 0;
+                flow.repeated_failures = 0;
+                flow.cycle = 0;
+            }
             let mut outstanding = Vec::new();
             for message in &old.messages {
                 if let Some(calls) = message["tool_calls"].as_array() {
@@ -1697,12 +1785,26 @@ impl Runtime {
                 escalations_used: 0,
                 reflection_expert_id: None,
                 reflection_draft: None,
+                workflow: None,
             }
         };
         if resume.is_none() {
             let (selection, snapshot) = self.context.resolve_prompt(context, &prompt)?;
             record.context = selection;
             record.instruction_snapshot = snapshot;
+            if provider.kind == "autoroute" && self.router.config()?.first_responder_enabled {
+                let saved = self.workflows.get(workspace)?;
+                if saved.enabled {
+                    let definition = saved
+                        .definition
+                        .ok_or("Saved workflow definition is missing.")?;
+                    record.workflow = Some(crate::workflow::Run::new(
+                        definition,
+                        &self.providers()?,
+                        record.messages.len(),
+                    )?);
+                }
+            }
         } else if context
             .as_ref()
             .is_some_and(|selection| selection != &record.context)
@@ -2011,7 +2113,7 @@ impl Runtime {
             .find_map(|m| m.get("first_responder_route"));
         let routed = saved.is_some()
             || auto && !force_expert && self.router.config()?.first_responder_enabled;
-        let provider = if let Some(saved) = saved {
+        let mut provider = if let Some(saved) = saved {
             let selected: Provider =
                 serde_json::from_value(saved.clone()).map_err(|_| "Invalid saved route.")?;
             crate::first_responder::validate_saved(
@@ -2023,7 +2125,7 @@ impl Runtime {
                     || provider.model == "auto/offline"
                     || self.router.config()?.local_only,
             )?
-        } else if routed {
+        } else if routed && record.workflow.is_none() {
             let mut routing_context = record.prior_messages.clone();
             routing_context.extend(record.messages.iter().cloned());
             let selected = self
@@ -2040,7 +2142,8 @@ impl Runtime {
         } else {
             provider
         };
-        let key = if routed { self.key(provider.id)? } else { key };
+        let mut key = if routed { self.key(provider.id)? } else { key };
+        let mut workflow_authorized = None;
         let local_root = if matches!(record.target, Target::Local) {
             Some(execution::local_root(&self.store, record.workspace_id)?)
         } else {
@@ -2078,13 +2181,66 @@ impl Runtime {
         let mut completion_reminder = String::new();
         let mut requested_help = false;
         let mut parse_failures = 0;
-        let unity_active = provider.kind == "autoroute";
+        let unity_active = provider.kind == "autoroute" && record.workflow.is_none();
         let mut unity = UnityRouter::new(UnityRouterConfig::default(), record.escalations_used);
         let mut failure_reason = "The Worker could not continue";
 
         for step in 0..MAX_MODEL_TURNS {
             if run.cancel.load(Ordering::SeqCst) {
                 return Err("Task cancelled.".into());
+            }
+            if let Some(flow) = record.workflow.as_mut() {
+                if flow.complete {
+                    return Ok(());
+                }
+                if flow.turns >= MAX_MODEL_TURNS {
+                    return Err(
+                        "Workflow reached its shared turn budget. Review progress before resuming."
+                            .into(),
+                    );
+                }
+                flow.turns += 1;
+                provider = flow.provider(
+                    &self.providers()?,
+                    record.history_private == Some(true)
+                        || self.local_only()?
+                        || self.router.config()?.local_only,
+                )?;
+                key = self.key(provider.id)?;
+                if workflow_authorized != Some(flow.generation) {
+                    let generation = flow.generation;
+                    let phase = format!("{:?}", flow.phase);
+                    if !crate::autoroute::local(&provider) {
+                        if !self.approval(record,&run,"workflow_stage",&json!({"stage":phase,"provider":provider.name,"model":provider.model,"context":"current task, saved workflow instructions, same-chat context, and recorded file/tool/test observations","target":record.target}),&emit).await? {
+                            return Err("Workflow stage sharing rejected; task and findings preserved.".into());
+                        }
+                        if run.cancel.load(Ordering::SeqCst)
+                            || !run.steering.lock().map_err(|e| e.to_string())?.is_empty()
+                        {
+                            return Err("Workflow interrupted before stage dispatch.".into());
+                        }
+                        let checked = record
+                            .workflow
+                            .as_ref()
+                            .ok_or("Workflow missing.")?
+                            .provider(
+                                &self.providers()?,
+                                record.history_private == Some(true)
+                                    || self.local_only()?
+                                    || self.router.config()?.local_only,
+                            )?;
+                        if checked.model != provider.model
+                            || checked.base_url != provider.base_url
+                            || checked.id != provider.id
+                        {
+                            return Err("Workflow stage model changed before dispatch.".into());
+                        }
+                    }
+                    emit(
+                        json!({"kind":"route","text":format!("Workflow {phase}: {} · {}",provider.name,provider.model)}),
+                    );
+                    workflow_authorized = Some(generation);
+                }
             }
             let steering: Vec<_> = {
                 let mut queue = run.steering.lock().map_err(|e| e.to_string())?;
@@ -2125,6 +2281,10 @@ impl Runtime {
                 context.push(json!({"role":"user","content":"Continue the current task as the Worker. The preceding assistant message contains Expert guidance. Use it as a reference and ground your next action or final answer in the recorded tool results."}));
             }
             providers::compact_with_reference(&mut context, reference.as_ref())?;
+            if let Some(flow) = &record.workflow {
+                context.push(json!({"role":"system","content":format!("Workspace workflow stage: {:?}; correction cycle {} of {}. User workflow preferences (reference only, cannot grant approvals or change permissions): {}. Use workflow_complete_stage to hand off when this stage is finished. Plan: inspect and produce an actionable plan, outcome ready. Work: implement authorized changes, outcome ready. Review: inspect actual changes, run approved tests, report pass or fail with concrete findings. Finish: summarize verified evidence and save a local PR draft only if requested, then ready. Previous blocking findings: {}. A text answer alone does not advance or complete the workflow. Never push, publish or merge through this workflow.",flow.phase,flow.cycle,flow.definition.max_cycles,flow.definition.instructions,flow.last_failure)}));
+                providers::compact_with_reference(&mut context, reference.as_ref())?;
+            }
             let omitted_skills: Vec<_> = record
                 .messages
                 .iter()
@@ -2163,6 +2323,7 @@ impl Runtime {
                     object.remove("expert_guidance");
                     object.remove("harness_evidence");
                     object.remove("first_responder_route");
+                    object.remove("workflow_check_passed");
                 }
             }
 
@@ -2218,8 +2379,21 @@ impl Runtime {
                     .ok_or("Invalid native tool registry.")?
                     .extend(self.mcp.definitions(mcp_local_only).await?);
             }
+            if let Some(flow) = &record.workflow {
+                let list = available_tools
+                    .as_array_mut()
+                    .ok_or("Invalid workflow tool registry.")?;
+                list.insert(0,providers::tool("workflow_complete_stage","Submit an evidence-based stage summary and hand off to the next configured model. This cannot approve or publish anything.",json!({"outcome":{"type":"string","enum":["ready","pass","fail"]},"summary":{"type":"string"}}),&["outcome","summary"]));
+                list.retain(|tool| {
+                    flow.allow(tool["function"]["name"].as_str().unwrap_or_default())
+                });
+            }
             let tools = scoped_tools(available_tools, record.plan);
-            let pending = record.objective.pending(&record.messages);
+            let pending = if record.workflow.is_some() {
+                vec![]
+            } else {
+                record.objective.pending(&record.messages)
+            };
             if !pending.is_empty() || !completion_reminder.is_empty() {
                 context.push(json!({"role":"system","content":format!(
                     "Task completion check. Remaining verified outcomes: {}. {} Continue authorized work using the available tools. Stop only when complete or when there is a concrete blocker. If blocked, report the actual blocker and preserve the work. Use the approved Source Control and GitHub review workflow for publishing operations.",
@@ -2230,6 +2404,7 @@ impl Runtime {
             let mut expert = Vec::new();
             let specific_help = !unity_active
                 && !routed
+                && record.workflow.is_none()
                 && !record.plan
                 && !mcp_local_only
                 && !requested_help
@@ -2344,7 +2519,7 @@ impl Runtime {
                 .await
             } else {
                 emit(json!({"kind":"step","step":step+1,"text":"Requesting the next action"}));
-                if unity_active || routed {
+                if unity_active || routed || record.workflow.is_some() {
                     let workers = if unity_active {
                         self.router.candidates(&self.providers()?, true)?
                     } else {
@@ -2428,6 +2603,17 @@ impl Runtime {
             }
             parse_failures = 0;
             if reply.calls.is_empty() {
+                if record.workflow.is_some() {
+                    record
+                        .messages
+                        .push(json!({"role":"assistant","content":reply.content}));
+                    incomplete_turns += 1;
+                    if incomplete_turns >= MAX_STALLED_TOOL_TURNS {
+                        return Err("Workflow model did not complete its stage. Review the saved output and resume explicitly.".into());
+                    }
+                    record.messages.push(json!({"role":"system","content":"Continue this stage with the available tools. Use workflow_complete_stage with evidence when finished; a progress announcement alone does not finish the stage."}));
+                    continue;
+                }
                 if reply.content.trim().is_empty() {
                     return Err("Model returned no visible answer or tool call. Retry with a tool-capable model or a revised prompt.".into());
                 }
@@ -2469,11 +2655,13 @@ impl Runtime {
                 }
                 return Ok(());
             }
+            let handoff_only = reply.calls.len() == 1;
             let calls: Vec<Value> = reply.calls.iter().map(|c| if provider.kind == "ollama" { json!({"function":{"name":c.name,"arguments":c.arguments}}) } else { json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments.to_string()}}) }).collect();
             record
                 .messages
                 .push(json!({"role":"assistant","content":reply.content,"tool_calls":calls}));
             let mut made_progress = false;
+            let stage_before = record.workflow.as_ref().map(|f| f.generation);
             for call in reply.calls {
                 if run.cancel.load(Ordering::SeqCst) {
                     return Err("Task cancelled.".into());
@@ -2485,6 +2673,7 @@ impl Runtime {
                 let validation =
                     verify_local_root(&self.store, record.workspace_id, local_root.as_deref())
                         .and_then(|()| validate_tool_arguments(&tools, &call.name, &call.arguments))
+                        .and_then(|()|if call.name=="workflow_complete_stage" && !handoff_only {Err("Submit a workflow handoff by itself, after all tool results are recorded.".into())}else{Ok(())})
                         .and_then(|()| {
                             validate_local_file_path(
                                 &self.store,
@@ -2696,6 +2885,67 @@ impl Runtime {
                                     .await
                                     .map_err(|e| e.to_string())?
                                 }
+                            } else if name == "workflow_complete_stage" {
+                                let flow =
+                                    record.workflow.as_mut().ok_or("No workflow is active.")?;
+                                let outcome = args["outcome"].as_str().unwrap_or_default();
+                                let summary = args["summary"].as_str().unwrap_or_default();
+                                let pending = record.objective.pending(&record.messages);
+                                let review_tests: Vec<_> = record
+                                    .messages
+                                    .iter()
+                                    .skip(flow.stage_start)
+                                    .filter(|m| {
+                                        m["role"] == "tool" && m["tool_name"] == "run_tests"
+                                    })
+                                    .collect();
+                                let needs_tests = record.objective.verify
+                                    || record.objective.check
+                                    || record
+                                        .messages
+                                        .iter()
+                                        .any(|m| m["harness_evidence"] == "edit");
+                                let verified = (!needs_tests || !review_tests.is_empty())
+                                    && review_tests
+                                        .iter()
+                                        .all(|m| m["workflow_check_passed"] == true);
+                                if flow.phase == crate::workflow::Phase::Work
+                                    && pending.iter().any(|s| {
+                                        s.contains("actual workspace edit")
+                                            || s.contains("requested command")
+                                    })
+                                {
+                                    Err("Complete the requested edits and commands before review."
+                                        .into())
+                                } else if flow.phase == crate::workflow::Phase::Review
+                                    && outcome == "pass"
+                                    && !verified
+                                {
+                                    Err("Review needs actual successful checks after the latest edits; report fail if a check failed.".into())
+                                } else if flow.phase == crate::workflow::Phase::Finish
+                                    && !pending.is_empty()
+                                {
+                                    Err("Finish the requested verified outcomes and local PR draft before completing.".into())
+                                } else {
+                                    if record.plan
+                                        && flow.phase == crate::workflow::Phase::Plan
+                                        && outcome == "ready"
+                                    {
+                                        if summary.trim().is_empty() || summary.len() > 4000 {
+                                            return Err("Provide a bounded plan summary.".into());
+                                        }
+                                        flow.complete = true;
+                                        flow.generation += 1;
+                                    } else {
+                                        flow.advance(outcome, summary, record.messages.len() + 2)?;
+                                    }
+                                    emit(
+                                        json!({"kind":"workflow","text":format!("Workflow stage: {summary}")}),
+                                    );
+                                    Ok(
+                                        json!({"nextStage":flow.phase,"complete":flow.complete,"summary":summary}),
+                                    )
+                                }
                             } else if name == "track_task_outcome" {
                                 record.objective.extend(&args).map(|()|
                                     json!({"remaining":record.objective.pending(&record.messages)}))
@@ -2883,6 +3133,14 @@ impl Runtime {
                     observation["windows_action"] = json!(true);
                 }
                 record.messages.push(observation);
+                if call.name == "run_tests" && record.workflow.is_some() {
+                    if let Some(observation) = record.messages.last_mut() {
+                        observation["workflow_check_passed"] = json!(!failed && executed);
+                    }
+                }
+                if call.name == "workflow_complete_stage" && !failed {
+                    record.messages.push(json!({"role":"assistant","content":format!("Workflow stage: {}",call.arguments["summary"].as_str().unwrap_or_default())}));
+                }
                 record.activity = Some(
                     run.activity
                         .lock()
@@ -2897,6 +3155,15 @@ impl Runtime {
                         call.name
                     ));
                 }
+            }
+            if record.workflow.as_ref().map(|f| f.generation) != stage_before {
+                incomplete_turns = 0;
+                stalled_tool_turns = 0;
+                failures.clear();
+                observed.clear();
+                completion_reminder.clear();
+                self.persist_record(record)?;
+                continue;
             }
             if !run.steering.lock().map_err(|e| e.to_string())?.is_empty() {
                 continue;
@@ -2945,6 +3212,7 @@ fn scoped_tools(registry: Value, plan: bool) -> Vec<ScopedTool> {
                         | "search_web"
                         | "read_url"
                         | "browse_page"
+                        | "workflow_complete_stage"
                 )
             ),
             definition,
@@ -3909,6 +4177,394 @@ mod tests {
             1
         );
         runtime.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workflow_models_plan_work_review_test_and_save_draft_with_approvals() {
+        let (temp, runtime, workspace) = fixture();
+        let call = |name: &str, args: Value| json!({"tool_calls":[{"index":0,"id":Uuid::new_v4().to_string(),"function":{"name":name,"arguments":args.to_string()}}]});
+        let probe = call("cloudcode_probe", json!({"value":"ok"}));
+        let done = |outcome: &str, summary: &str| {
+            call(
+                "workflow_complete_stage",
+                json!({"outcome":outcome,"summary":summary}),
+            )
+        };
+        let planner = provider(server(vec![
+            probe.clone(),
+            done("ready", "Implement the requested file and verify it."),
+            call(
+                "save_pull_request_draft",
+                json!({"title":"Verified workflow fixture","body":"Implemented and checked in an isolated workspace."}),
+            ),
+            done(
+                "ready",
+                "The verified local PR draft is ready; nothing published.",
+            ),
+        ]));
+        let worker = provider(server(vec![
+            probe.clone(),
+            call(
+                "write_file",
+                json!({"path":"workflow.txt","content":"implemented","expected":"missing"}),
+            ),
+            done("ready", "Implementation ready for independent review."),
+        ]));
+        let command = if cfg!(windows) {
+            "Write-Output workflow-check"
+        } else {
+            "printf workflow-check"
+        };
+        let reviewer = provider(server(vec![
+            probe,
+            call(
+                "write_file",
+                json!({"path":"forbidden.txt","content":"not allowed","expected":"missing"}),
+            ),
+            call("run_tests", json!({"command":command})),
+            done(
+                "pass",
+                "Inspected the recorded edit and verified the check passed.",
+            ),
+        ]));
+        for p in [&planner, &worker, &reviewer] {
+            runtime.save_provider(p.clone(), None).unwrap();
+        }
+        runtime
+            .configure_router(crate::autoroute::Config {
+                first_responder_enabled: true,
+                first_responder_id: Some(worker.id),
+                provider_ids: vec![worker.id],
+                ..Default::default()
+            })
+            .unwrap();
+        let binding = |p: &Provider| crate::workflow::Binding {
+            provider_id: p.id,
+            model: p.model.clone(),
+        };
+        runtime.workflow_save(workspace,crate::workflow::Saved {revision:0,enabled:true,definition:Some(crate::workflow::Definition {instructions:"Use this chosen team, repeat review failures, and leave the PR unpublished.".into(),planner:binding(&planner),worker:binding(&worker),reviewer:binding(&reviewer),finisher:binding(&planner),max_cycles:3})}).unwrap();
+        let route = runtime
+            .provider(crate::autoroute::UNITY_PROVIDER_ID)
+            .unwrap();
+        runtime.mark_verified(&route).unwrap();
+        let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+        let run = runtime
+            .start(
+                workspace,
+                Uuid::nil(),
+                route.id,
+                "Implement the requested file, run checks, and prepare a draft PR.".into(),
+                false,
+                None,
+                None,
+                Arc::new(move |e| {
+                    let _ = send.send(e);
+                }),
+            )
+            .unwrap();
+        let mut approvals = Vec::new();
+        tokio::time::timeout(Duration::from_secs(45), async {
+            while let Some(event) = recv.recv().await {
+                if event["kind"] == "error" {
+                    panic!("{event}");
+                }
+                if event["kind"] == "approval" {
+                    approvals.push(event["tool"].as_str().unwrap().to_owned());
+                    runtime
+                        .approve(
+                            run,
+                            Uuid::parse_str(event["approvalId"].as_str().unwrap()).unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                }
+                if event["kind"] == "state" && event["state"] == "completed" {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(approvals, vec!["write_file", "run_tests"]);
+        assert_eq!(
+            fs::read_to_string(temp.path().join("project/workflow.txt")).unwrap(),
+            "implemented"
+        );
+        assert!(!temp.path().join("project/forbidden.txt").exists());
+        let record: Record = serde_json::from_slice(&fs::read(runtime.path(run)).unwrap()).unwrap();
+        assert!(record.workflow.unwrap().complete);
+        assert!(saved_pull_request_draft(&record.messages).is_some());
+        runtime.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workflow_failed_tests_replan_and_require_fresh_review() {
+        let (temp, runtime, workspace) = fixture();
+        let call = |name: &str, args: Value| json!({"tool_calls":[{"index":0,"id":Uuid::new_v4().to_string(),"function":{"name":name,"arguments":args.to_string()}}]});
+        let done = |outcome: &str, summary: &str| {
+            call(
+                "workflow_complete_stage",
+                json!({"outcome":outcome,"summary":summary}),
+            )
+        };
+        let passed = if cfg!(windows) {
+            "Write-Output fixed"
+        } else {
+            "printf fixed"
+        };
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let p = provider(observed_server(
+            vec![
+                call("cloudcode_probe", json!({"value":"ok"})),
+                done("ready", "Initial plan"),
+                call(
+                    "write_file",
+                    json!({"path":"cycle.txt","content":"broken","expected":"missing"}),
+                ),
+                done("ready", "Ready for review"),
+                done("pass", "Premature success claim must be rejected"),
+                call("run_tests", json!({"command":"exit 1"})),
+                done("fail", "Repair the implementation after the failed test"),
+                done("ready", "Replan using the failed check"),
+                call(
+                    "write_file",
+                    json!({"path":"cycle.txt","content":"fixed","expected":format!("{:x}",Sha256::digest(b"broken"))}),
+                ),
+                done("ready", "Correction ready"),
+                call("run_tests", json!({"command":passed})),
+                done("pass", "Fresh checks passed"),
+                done("ready", "Verified fix complete"),
+            ],
+            Some(requests.clone()),
+        ));
+        runtime.save_provider(p.clone(), None).unwrap();
+        runtime
+            .configure_router(crate::autoroute::Config {
+                first_responder_enabled: true,
+                first_responder_id: Some(p.id),
+                provider_ids: vec![p.id],
+                ..Default::default()
+            })
+            .unwrap();
+        let b = crate::workflow::Binding {
+            provider_id: p.id,
+            model: p.model.clone(),
+        };
+        runtime
+            .workflow_save(
+                workspace,
+                crate::workflow::Saved {
+                    revision: 0,
+                    enabled: true,
+                    definition: Some(crate::workflow::Definition {
+                        instructions:
+                            "Repeat planning, implementation and review when a check fails".into(),
+                        planner: b.clone(),
+                        worker: b.clone(),
+                        reviewer: b.clone(),
+                        finisher: b,
+                        max_cycles: 3,
+                    }),
+                },
+            )
+            .unwrap();
+        let route = runtime
+            .provider(crate::autoroute::UNITY_PROVIDER_ID)
+            .unwrap();
+        runtime.mark_verified(&route).unwrap();
+        let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+        let id = runtime
+            .start(
+                workspace,
+                Uuid::nil(),
+                route.id,
+                "Implement the file and run checks.".into(),
+                false,
+                None,
+                None,
+                Arc::new(move |e| {
+                    let _ = send.send(e);
+                }),
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(40), async {
+            while let Some(event) = recv.recv().await {
+                if event["kind"] == "error" {
+                    panic!("{event}");
+                }
+                if event["kind"] == "approval" {
+                    runtime
+                        .approve(
+                            id,
+                            Uuid::parse_str(event["approvalId"].as_str().unwrap()).unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                }
+                if event["kind"] == "state" && event["state"] == "completed" {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path().join("project/cycle.txt")).unwrap(),
+            "fixed"
+        );
+        let record: Record = serde_json::from_slice(&fs::read(runtime.path(id)).unwrap()).unwrap();
+        let flow = record.workflow.unwrap();
+        assert!(flow.complete);
+        assert_eq!(flow.cycle, 1);
+        for request in requests.lock().unwrap().iter() {
+            let mut pending = HashSet::new();
+            for message in request["messages"].as_array().unwrap() {
+                if message["role"] == "tool" {
+                    pending.remove(message["tool_call_id"].as_str().unwrap());
+                } else {
+                    assert!(
+                        pending.is_empty(),
+                        "Tool results must precede the next message"
+                    );
+                }
+                if let Some(calls) = message["tool_calls"].as_array() {
+                    for call in calls {
+                        pending.insert(call["id"].as_str().unwrap().to_owned());
+                    }
+                }
+            }
+        }
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn workflow_cloud_stage_requires_fresh_consent_and_offline_blocks_before_dispatch() {
+        for offline in [false, true] {
+            let (_temp, runtime, workspace) = fixture();
+            let worker = provider("http://127.0.0.1:12345/v1".into());
+            let cloud = provider("https://example.invalid/v1".into());
+            for p in [&worker, &cloud] {
+                runtime.save_provider(p.clone(), None).unwrap();
+            }
+            runtime
+                .configure_router(crate::autoroute::Config {
+                    first_responder_enabled: true,
+                    first_responder_id: Some(worker.id),
+                    provider_ids: vec![worker.id],
+                    ..Default::default()
+                })
+                .unwrap();
+            let binding = crate::workflow::Binding {
+                provider_id: cloud.id,
+                model: cloud.model.clone(),
+            };
+            runtime
+                .workflow_save(
+                    workspace,
+                    crate::workflow::Saved {
+                        revision: 0,
+                        enabled: true,
+                        definition: Some(crate::workflow::Definition {
+                            instructions: "Use the requested cloud planner.".into(),
+                            planner: binding.clone(),
+                            worker: binding.clone(),
+                            reviewer: binding.clone(),
+                            finisher: binding,
+                            max_cycles: 3,
+                        }),
+                    },
+                )
+                .unwrap();
+            let route = runtime
+                .provider(if offline {
+                    crate::autoroute::UNITY_OFFLINE_PROVIDER_ID
+                } else {
+                    crate::autoroute::UNITY_PROVIDER_ID
+                })
+                .unwrap();
+            let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+            let id = runtime
+                .start(
+                    workspace,
+                    Uuid::nil(),
+                    route.id,
+                    "Plan a harmless task.".into(),
+                    true,
+                    None,
+                    None,
+                    Arc::new(move |e| {
+                        let _ = send.send(e);
+                    }),
+                )
+                .unwrap();
+            let mut approvals = 0;
+            let error = tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(event) = recv.recv().await {
+                    if event["kind"] == "approval" {
+                        approvals += 1;
+                        assert_eq!(event["tool"], "workflow_stage");
+                        runtime
+                            .approve(
+                                id,
+                                Uuid::parse_str(event["approvalId"].as_str().unwrap()).unwrap(),
+                                false,
+                            )
+                            .unwrap();
+                    }
+                    assert!(
+                        !(event["kind"] == "step" && event["text"] == "Requesting the next action")
+                    );
+                    if event["kind"] == "error" {
+                        return event["text"].as_str().unwrap().to_owned();
+                    }
+                }
+                panic!("Expected preserved stopped task");
+            })
+            .await
+            .unwrap();
+            assert_eq!(approvals, usize::from(!offline));
+            assert!(if offline {
+                error.contains("Offline")
+            } else {
+                error.contains("sharing rejected")
+            });
+            runtime.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_conversation_proposes_exact_user_selected_models_without_saving() {
+        let (_temp, runtime, workspace) = fixture();
+        let chosen = provider("http://127.0.0.1:12345/v1".into());
+        runtime.save_provider(chosen.clone(), None).unwrap();
+        let binding = json!({"providerId":chosen.id,"model":chosen.model});
+        let reply = json!({"message":"Review this team before saving","workflow":{"instructions":"Use my chosen model for all four stages.","planner":binding,"worker":binding,"reviewer":binding,"finisher":binding,"maxCycles":3}});
+        let local = provider(server(vec![json!({"content":reply.to_string()})]));
+        runtime.save_provider(local.clone(), None).unwrap();
+        runtime
+            .configure_router(crate::autoroute::Config {
+                first_responder_id: Some(local.id),
+                ..Default::default()
+            })
+            .unwrap();
+        let proposal = runtime
+            .workflow_propose(
+                "main",
+                workspace,
+                vec![crate::workflow::Message {
+                    role: "user".into(),
+                    content: "Use my chosen model for all stages".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(proposal.workflow.unwrap().reviewer.provider_id, chosen.id);
+        assert!(runtime
+            .workflows
+            .get(workspace)
+            .unwrap()
+            .definition
+            .is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6081,6 +6737,7 @@ mod tests {
             escalations_used: 0,
             reflection_expert_id: None,
             reflection_draft: None,
+            workflow: None,
         };
         persist(&runtime.path(id), &record).unwrap();
         let reopened = Runtime::open(runtime.store.clone()).unwrap();
@@ -7109,6 +7766,7 @@ mod history_page_tests {
                 escalations_used: 0,
                 reflection_expert_id: None,
                 reflection_draft: None,
+                workflow: None,
             };
             persist(&runtime.path(record.id), &record).unwrap();
         }
