@@ -89,29 +89,29 @@
       "agents/**/*",
       "package.json"
     ],
-    "extraResources": [
-      {
-        "from": "vendor/obscura/win32-x64",
-        "to": "obscura",
-        "filter": [
-          "**/*"
-        ]
-      },
-      {
-        "from": "vendor/obscura/LICENSE",
-        "to": "obscura/LICENSE"
-      },
-      {
-        "from": "vendor/obscura/NOTICE.md",
-        "to": "obscura/NOTICE.md"
-      }
-    ],
     "asar": true,
     "win": {
       "target": [
         "nsis"
       ],
-      "artifactName": "CloudCode-Local-Setup-${version}.${ext}"
+      "artifactName": "CloudCode-Local-Setup-${version}.${ext}",
+      "extraResources": [
+        {
+          "from": "vendor/obscura/win32-x64",
+          "to": "obscura",
+          "filter": [
+            "**/*"
+          ]
+        },
+        {
+          "from": "vendor/obscura/LICENSE",
+          "to": "obscura/LICENSE"
+        },
+        {
+          "from": "vendor/obscura/NOTICE.md",
+          "to": "obscura/NOTICE.md"
+        }
+      ]
     },
     "mac": {
       "category": "public.app-category.developer-tools",

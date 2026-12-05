@@ -55,6 +55,26 @@ export default function RustFullIDE({ IDE, flush }) {
         event.preventDefault();
         setSettings(false);
       }
-    }}><div className="workspace-dialog-header"><h3>CloudCode · Settings</h3></div><div className="workspace-dialog-fields"><button className="cc-btn cc-btn-primary" autoFocus onClick={() => { setSettings(false); window.dispatchEvent(new Event('cloudcode-open-model-settings')); }}>AI connections</button><button className="cc-btn cc-btn-secondary" onClick={()=>{setSettings(false);window.dispatchEvent(new Event('cloudcode-open-agent-settings'));}}>Agents and skills</button><button className="cc-btn cc-btn-secondary" onClick={() => {setShowGit(value => !value);setShowMemory(false);}}>Git Connections</button>{showGit && <Suspense fallback={<p>Loading Git connections…</p>}><NativeGitConnections /></Suspense>}<button className="cc-btn cc-btn-secondary" onClick={() => {setShowMemory(value => !value);setShowGit(false);}}>AI Memory</button>{showMemory && <Suspense fallback={<p>Loading memory…</p>}><NativeMemoryPanel key={settings} workspaceId={settings} /></Suspense>}<button className="cc-btn cc-btn-secondary" onClick={() => {setShowMcp(value => !value);setShowGit(false);setShowMemory(false);}}>MCP Connections</button>{showMcp && <Suspense fallback={<p>Loading MCP connections...</p>}><NativeMcpPanel /></Suspense>}<button className="cc-btn cc-btn-secondary" onClick={()=>setShowComfy(value=>!value)}>ComfyUI</button>{showComfy&&<Suspense fallback={<p>Loading ComfyUI...</p>}><NativeComfyPanel/></Suspense>}<button className="cc-btn cc-btn-secondary" onClick={()=>setShowCompanion(v=>!v)}>Desktop Companion</button>{showCompanion&&<Suspense fallback={<p>Loading companion...</p>}><NativeCompanionSettings/></Suspense>}{/Windows/i.test(navigator.userAgent) && <><button className="cc-btn cc-btn-secondary" onClick={()=>setShowWindowsUse(value=>!value)}>Windows GUI Automation</button>{showWindowsUse && <Suspense fallback={<p>Loading Windows settings…</p>}><WindowsUseSettings /></Suspense>}</>}<button className="cc-btn cc-btn-secondary" onClick={()=>setShowUpdates(v=>!v)}>App Updates</button>{showUpdates&&<Suspense fallback={<p>Loading update status...</p>}><NativeUpdatesPanel/></Suspense>}<button className="cc-btn cc-btn-secondary" onClick={() => setSettings(false)}>Close</button></div></section></div>}
+    }}><div className="workspace-dialog-header"><h3>CloudCode · Settings</h3></div><div className="workspace-dialog-fields">
+      <div className="cc-settings-group">
+        <span className="cc-settings-group-title">Models and agents</span>
+        <button className="cc-btn cc-btn-primary" autoFocus onClick={() => { setSettings(false); window.dispatchEvent(new Event('cloudcode-open-model-settings')); }}>AI connections</button>
+        <button className="cc-btn cc-btn-secondary" onClick={()=>{setSettings(false);window.dispatchEvent(new Event('cloudcode-open-agent-settings'));}}>Agents and skills</button>
+        <button className="cc-btn cc-btn-secondary" onClick={() => {setShowMemory(value => !value);setShowGit(false);}}>AI Memory</button>{showMemory && <Suspense fallback={<p>Loading memory…</p>}><NativeMemoryPanel key={settings} workspaceId={settings} /></Suspense>}
+      </div>
+      <div className="cc-settings-group">
+        <span className="cc-settings-group-title">Workspace and integrations</span>
+        <button className="cc-btn cc-btn-secondary" onClick={() => {setShowGit(value => !value);setShowMemory(false);}}>Git Connections</button>{showGit && <Suspense fallback={<p>Loading Git connections…</p>}><NativeGitConnections /></Suspense>}
+        <button className="cc-btn cc-btn-secondary" onClick={() => {setShowMcp(value => !value);setShowGit(false);setShowMemory(false);}}>MCP Connections</button>{showMcp && <Suspense fallback={<p>Loading MCP connections...</p>}><NativeMcpPanel /></Suspense>}
+        <button className="cc-btn cc-btn-secondary" onClick={()=>setShowComfy(value=>!value)}>ComfyUI</button>{showComfy&&<Suspense fallback={<p>Loading ComfyUI...</p>}><NativeComfyPanel/></Suspense>}
+      </div>
+      <div className="cc-settings-group">
+        <span className="cc-settings-group-title">App and system</span>
+        <button className="cc-btn cc-btn-secondary" onClick={()=>setShowCompanion(v=>!v)}>Desktop Companion</button>{showCompanion&&<Suspense fallback={<p>Loading companion...</p>}><NativeCompanionSettings/></Suspense>}
+        {/Windows/i.test(navigator.userAgent) && <><button className="cc-btn cc-btn-secondary" onClick={()=>setShowWindowsUse(value=>!value)}>Windows GUI Automation</button>{showWindowsUse && <Suspense fallback={<p>Loading Windows settings…</p>}><WindowsUseSettings /></Suspense>}</>}
+        <button className="cc-btn cc-btn-secondary" onClick={()=>setShowUpdates(v=>!v)}>App Updates</button>{showUpdates&&<Suspense fallback={<p>Loading update status...</p>}><NativeUpdatesPanel/></Suspense>}
+      </div>
+      <button className="cc-btn cc-btn-secondary" onClick={() => setSettings(false)}>Close</button>
+    </div></section></div>}
   </>;
 }

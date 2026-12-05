@@ -1400,7 +1400,7 @@ export default function CloudCodeIDE({ native = null, approvalReview = null } = 
               <button 
                 onClick={handleExecute}
                 disabled={!activeFileId || !connections.find(c => c.id === activeConnectionId)?.enabled || sshBusy}
-                className="flex items-center space-x-1 px-3 py-1.5 rounded bg-green-600 hover:bg-green-500 text-white disabled:opacity-50 disabled:cursor-not-allowed text-xs shadow-lg shadow-green-900/20 transition-all"
+                className="flex items-center space-x-1 px-3 py-1.5 rounded-lg bg-green-600 hover:bg-green-500 text-white disabled:opacity-50 disabled:cursor-not-allowed text-xs transition-colors"
                 title="Execute on active connection"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
