@@ -1253,7 +1253,7 @@ async fn repository_generate_commit_message(
 
 #[cfg(test)]
 mod commit_message_tests {
-    use super::generate_commit_message_impl;
+    use super::{generate_commit_message_impl, Store, Uuid};
     use serde_json::json;
     use std::fs;
     use std::io::{Read, Write};
@@ -1262,7 +1262,6 @@ mod commit_message_tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use std::time::Duration;
-    use uuid::Uuid;
 
     fn mock_openai_server(message: &str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1329,7 +1328,7 @@ mod commit_message_tests {
             .unwrap()
             .success());
 
-        let store = Arc::new(crate::store::Store::open(root.path().join("profile")).unwrap());
+        let store = Arc::new(Store::open(root.path().join("profile")).unwrap());
         let workspace = store.add_workspace(repo).unwrap().id;
         let runtime = Arc::new(crate::agent::Runtime::open(store.clone()).unwrap());
 
@@ -1387,12 +1386,9 @@ mod commit_message_tests {
         runtime.save_provider(local.clone(), None).unwrap();
         runtime
             .configure_router(crate::autoroute::Config {
-                enabled: true,
                 local_only: true,
                 provider_ids: vec![cloud.id],
-                expert_provider_ids: vec![],
-                max_paid_turns: 0,
-                max_escalations_per_task: 0,
+                ..Default::default()
             })
             .unwrap();
 
