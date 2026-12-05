@@ -5174,6 +5174,91 @@ mod tests {
     }
 
     #[test]
+    fn walk_workspace_files_reports_nested_errors_as_partial() {
+        let (temp, runtime, workspace) = fixture();
+        let nested_dir = temp.path().join("project/sub");
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::write(nested_dir.join("bad.txt"), "hidden").unwrap();
+
+        let mut visited = Vec::new();
+        let outcome =
+            super::walk_workspace_files(&runtime.store, workspace, "", |_path, rel, _meta| {
+                if rel == "sub/bad.txt" {
+                    return Err("simulated read error".into());
+                }
+                visited.push(rel.to_owned());
+                Ok(true)
+            })
+            .unwrap();
+
+        assert!(!outcome.truncated);
+        assert_eq!(outcome.error_count, 1);
+        assert_eq!(outcome.errors.len(), 1);
+        assert!(outcome.errors[0].contains("sub/bad.txt"));
+        assert!(visited.iter().any(|path| path == "example.txt"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_search_reports_nested_locked_file_as_partial() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (temp, runtime, workspace) = fixture();
+        let nested_dir = temp.path().join("project/sub");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let locked_path = nested_dir.join("locked.txt");
+        fs::write(&locked_path, "fixture").unwrap();
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_path)
+            .unwrap();
+
+        let search =
+            super::local_search(&runtime.store, workspace, "", &json!({"query": "fixture"}))
+                .unwrap();
+        assert_eq!(search["partial"], true);
+        assert_eq!(search["truncated"], false);
+        assert_eq!(search["errorCount"], 1);
+        assert_eq!(search["matches"][0]["path"], "example.txt");
+        assert!(search["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("sub/locked.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_search_and_glob_report_unreadable_nested_dir_as_partial() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (temp, runtime, workspace) = fixture();
+        let blocked_dir = temp.path().join("project/blocked");
+        fs::create_dir_all(&blocked_dir).unwrap();
+        fs::write(blocked_dir.join("secret.txt"), "fixture").unwrap();
+        fs::set_permissions(&blocked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let search =
+            super::local_search(&runtime.store, workspace, "", &json!({"query": "fixture"}))
+                .unwrap();
+        let glob =
+            super::local_glob(&runtime.store, workspace, "", &json!({"pattern": "*.txt"})).unwrap();
+
+        fs::set_permissions(&blocked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(search["partial"], true);
+        assert!(search["errorCount"].as_u64().unwrap() >= 1);
+        assert!(!search["errors"].as_array().unwrap().is_empty());
+        assert_eq!(search["matches"][0]["path"], "example.txt");
+
+        assert_eq!(glob["partial"], true);
+        assert!(glob["errorCount"].as_u64().unwrap() >= 1);
+        assert!(!glob["errors"].as_array().unwrap().is_empty());
+        assert_eq!(glob["files"], json!(["example.txt"]));
+    }
+
+    #[test]
     fn worktree_path_is_checked_before_file_approval() {
         let (_temp, runtime, workspace) = fixture();
         let path = super::validate_local_file_path;
