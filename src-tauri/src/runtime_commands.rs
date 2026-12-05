@@ -1295,12 +1295,12 @@ mod commit_message_tests {
                     }
                 }
             }
-            let body = json!({
-                "choices": [{ "message": { "content": reply } }]
-            })
-            .to_string();
+            let body = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({ "choices": [{ "delta": { "content": reply } }] })
+            );
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
