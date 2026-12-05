@@ -45,11 +45,7 @@ pub fn resolve(kind: &str) -> Result<(PathBuf, Vec<String>)> {
             "Google Antigravity",
         ),
         #[cfg(not(windows))]
-        "antigravity" => (
-            "agy",
-            "CLOUDCODE_ANTIGRAVITY_PATH",
-            "Google Antigravity",
-        ),
+        "antigravity" => ("agy", "CLOUDCODE_ANTIGRAVITY_PATH", "Google Antigravity"),
         #[cfg(windows)]
         "claude" => ("claude.exe", "CLOUDCODE_CLAUDE_PATH", "Claude Code"),
         #[cfg(not(windows))]
@@ -1232,7 +1228,7 @@ mod tests {
         let variants = schema["properties"]["tool_call"]["anyOf"]
             .as_array()
             .unwrap();
-        assert_eq!(variants.len(), 5);
+        assert_eq!(variants.len(), 8);
         let read = &variants[1]["properties"]["arguments"];
         assert_eq!(read["additionalProperties"], false);
         assert!(read["required"]
@@ -1240,7 +1236,7 @@ mod tests {
             .unwrap()
             .contains(&json!("offset")));
         assert_eq!(read["properties"]["offset"]["anyOf"][1]["type"], "null");
-        let command = &variants[3]["properties"]["arguments"];
+        let command = &variants[5]["properties"]["arguments"];
         assert_eq!(command["properties"]["command"]["type"], "string");
         assert_eq!(
             reply_schema(&json!([]))["properties"]["tool_call"]["anyOf"],

@@ -5089,7 +5089,7 @@ mod tests {
         let plan = super::scoped_tools(registry.clone(), true);
         let act = super::scoped_tools(registry, false);
         assert_eq!(act.len(), super::MAX_ACTIVE_TOOLS);
-        assert_eq!(plan.len(), 4);
+        assert_eq!(plan.len(), 7);
         assert!(plan.iter().all(|tool| tool.read_only));
         let validate = super::validate_tool_arguments;
         assert!(validate(&plan, "execute_command", &json!({"command":"echo 1"})).is_err());
