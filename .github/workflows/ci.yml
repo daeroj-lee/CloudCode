@@ -34,4 +34,4 @@ jobs:
           pnpm run build
           pnpm run rust:ui:build
       - name: Run Rust unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+        run: cargo test --manifest-path src-tauri/Cargo.toml --workspace
