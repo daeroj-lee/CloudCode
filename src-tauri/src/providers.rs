@@ -731,10 +731,23 @@ pub fn tools(plan: bool) -> Value {
             json!({"path":{"type":"string","description":"Workspace-relative directory path. Use an empty string for the workspace root."},"offset":{"type":"integer"}}),
             &["path"],
         ),
+        tool(
+            "search_files",
+            "Search UTF-8 workspace files for a substring, returning matching path:line:text entries.",
+            json!({"query":{"type":"string","description":"Non-empty text to search for."},"path":{"type":"string","description":"Optional workspace-relative directory or file; empty string for workspace root."},"caseSensitive":{"type":"boolean"}}),
+            &["query"],
+        ),
+        tool(
+            "glob_files",
+            "Find workspace file paths matching a glob pattern (for example **/*.rs or src/**/*.tsx).",
+            json!({"pattern":{"type":"string","description":"Glob pattern to match workspace-relative paths."},"path":{"type":"string","description":"Optional workspace-relative directory; empty string for workspace root."},"limit":{"type":"integer","description":"Maximum paths to return (default 100, max 200)."}}),
+            &["pattern"],
+        ),
     ];
     if !plan {
-        tools.push(tool("execute_command", "Execute a noninteractive command on the workspace host with approval and a 60 second timeout.", json!({"command":{"type":"string"}}), &["command"]));
+        tools.push(tool("execute_command", "Execute a noninteractive command on the workspace host with approval and a 60 second timeout.", json!({"command":{"type":"string"},"workdir":{"type":"string","description":"Optional workspace-relative working directory (local workspaces)."}}), &["command"]));
         tools.push(tool("write_file", "Create or replace a UTF-8 workspace file. For a new file use `missing` as expected. To edit an existing file, first read it and use its current fingerprint.", json!({"path":{"type":"string"},"content":{"type":"string"},"expected":{"type":"string","description":"Current fingerprint for an existing file; use missing for creation. A blank value also means create only."}}), &["path","content","expected"]));
+        tools.push(tool("edit_file", "Replace an exact substring in an existing UTF-8 workspace file. First read the file and supply its current fingerprint.", json!({"path":{"type":"string"},"expected":{"type":"string","description":"Current fingerprint of the file from read_file."},"target":{"type":"string","description":"Exact existing text to replace (must match once)."},"replacement":{"type":"string","description":"Replacement text."}}), &["path","expected","target","replacement"]));
     }
     json!(tools)
 }

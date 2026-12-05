@@ -89,9 +89,19 @@ pub fn shell_executable() -> PathBuf {
         PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
             .join("System32/WindowsPowerShell/v1.0/powershell.exe")
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        PathBuf::from("/bin/bash")
+        std::env::var_os("SHELL")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("/bin/zsh"))
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::env::var_os("SHELL")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("/bin/bash"))
     }
 }
 pub fn ssh_args(alias: &str, interactive: bool) -> Vec<String> {
@@ -518,12 +528,34 @@ pub fn execute(
     cancel: Arc<AtomicBool>,
     emit: Events,
 ) -> Result<Value> {
+    execute_in(store, workspace, target, command, None, cancel, emit)
+}
+pub fn execute_in(
+    store: &Store,
+    workspace: Uuid,
+    target: &Target,
+    command: &str,
+    workdir: Option<&str>,
+    cancel: Arc<AtomicBool>,
+    emit: Events,
+) -> Result<Value> {
     if command.trim().is_empty() || command.len() > 16384 || command.contains('\0') {
         return Err("Invalid command.".into());
     }
     validate_target(target)?;
+    let workdir = workdir.map(str::trim).filter(|w| !w.is_empty());
     let mut process = match target {
         Target::Local => {
+            let cwd = match workdir {
+                Some(rel) => {
+                    let resolved = store.resolve(workspace, rel, false)?;
+                    if !resolved.is_dir() {
+                        return Err("Command workdir must be an existing directory.".into());
+                    }
+                    resolved
+                }
+                None => local_root(store, workspace)?,
+            };
             let mut p = Command::new(shell_executable());
             if cfg!(windows) {
                 p.args([
@@ -536,7 +568,7 @@ pub fn execute(
             } else {
                 p.args(["-lc", command]);
             }
-            p.current_dir(local_root(store, workspace)?);
+            p.current_dir(cwd);
             p
         }
         Target::Ssh {
@@ -544,6 +576,9 @@ pub fn execute(
             root,
             forwards,
         } => {
+            if workdir.is_some() {
+                return Err("Custom workdir is only supported on local workspaces.".into());
+            }
             let mut p = Command::new(ssh_executable());
             p.args(ssh_args(alias, false));
             p.arg(format!(

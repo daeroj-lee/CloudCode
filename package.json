@@ -18,6 +18,7 @@
     "verify": "pnpm lint && pnpm typecheck && pnpm build && pnpm test && pnpm smoke:desktop",
     "candidate": "node build/create-candidate.mjs",
     "package:win": "pnpm verify && electron-builder --win dir && powershell.exe -NoProfile -ExecutionPolicy Bypass -File build/package-installer.ps1",
+    "build:mac": "pnpm verify && electron-builder --mac",
     "rust:ui:dev": "vite --config vite.rust.config.mjs",
     "rust:ui:build": "vite build --config vite.rust.config.mjs",
     "rust:dev": "node build/run-rust.mjs dev",
@@ -89,29 +90,49 @@
       "agents/**/*",
       "package.json"
     ],
-    "extraResources": [
-      {
-        "from": "vendor/obscura/win32-x64",
-        "to": "obscura",
-        "filter": [
-          "**/*"
-        ]
-      },
-      {
-        "from": "vendor/obscura/LICENSE",
-        "to": "obscura/LICENSE"
-      },
-      {
-        "from": "vendor/obscura/NOTICE.md",
-        "to": "obscura/NOTICE.md"
-      }
-    ],
     "asar": true,
     "win": {
       "target": [
         "nsis"
       ],
-      "artifactName": "CloudCode-Local-Setup-${version}.${ext}"
+      "artifactName": "CloudCode-Local-Setup-${version}.${ext}",
+      "extraResources": [
+        {
+          "from": "vendor/obscura/win32-x64",
+          "to": "obscura",
+          "filter": [
+            "**/*"
+          ]
+        },
+        {
+          "from": "vendor/obscura/LICENSE",
+          "to": "obscura/LICENSE"
+        },
+        {
+          "from": "vendor/obscura/NOTICE.md",
+          "to": "obscura/NOTICE.md"
+        }
+      ]
+    },
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "artifactName": "CloudCode-Local-${version}-${arch}.${ext}"
     },
     "nsis": {
       "oneClick": false,
