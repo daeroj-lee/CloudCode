@@ -3229,34 +3229,62 @@ fn local_read(
     }
 }
 
-fn local_search(store: &Store, workspace: Uuid, relative: &str, args: &Value) -> Result<Value> {
-    let query = args["query"]
-        .as_str()
-        .filter(|q| !q.is_empty())
-        .ok_or("A non-empty search query is required.")?;
-    let case_sensitive = args["caseSensitive"].as_bool().unwrap_or(false);
-    let needle = if case_sensitive {
-        query.to_owned()
-    } else {
-        query.to_ascii_lowercase()
-    };
+struct WalkOutcome {
+    truncated: bool,
+    error_count: usize,
+    errors: Vec<String>,
+}
+
+fn record_walk_error(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    err: impl std::fmt::Display,
+    error_count: &mut usize,
+    errors: &mut Vec<String>,
+) {
+    *error_count += 1;
+    if errors.len() < 20 {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let label = if rel.is_empty() { "." } else { rel.as_str() };
+        errors.push(format!("{label}: {err}"));
+    }
+}
+
+fn walk_workspace_files(
+    store: &Store,
+    workspace: Uuid,
+    relative: &str,
+    mut visit: impl FnMut(&std::path::Path, &str, &fs::Metadata) -> std::result::Result<bool, String>,
+) -> Result<WalkOutcome> {
     let root = store.resolve(workspace, "", false)?;
     let start = store.resolve(workspace, relative, false)?;
     if sensitive_read_path(&start) {
         return Err("Sensitive path cannot be searched automatically.".into());
     }
-    let mut stack = vec![start];
-    let mut matches = Vec::new();
+    let start_meta = fs::symlink_metadata(&start)
+        .map_err(|e| format!("Could not access workspace path: {e}"))?;
+    if start_meta.file_type().is_symlink() {
+        return Err("Symlink targets cannot be searched automatically.".into());
+    }
+    let mut stack = vec![(start, true)];
     let mut truncated = false;
-    const MAX_MATCHES: usize = 50;
-    const MAX_FILE_BYTES: u64 = 1024 * 1024;
-    while let Some(path) = stack.pop() {
-        if matches.len() >= MAX_MATCHES {
-            truncated = true;
-            break;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
+    let mut error_count = 0usize;
+    let mut errors = Vec::new();
+    while let Some((path, is_start)) = stack.pop() {
+        let meta = if is_start {
+            start_meta.clone()
+        } else {
+            match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    record_walk_error(&root, &path, err, &mut error_count, &mut errors);
+                    continue;
+                }
+            }
         };
         if meta.file_type().is_symlink() || sensitive_read_path(&path) {
             continue;
@@ -3270,30 +3298,83 @@ fn local_search(store: &Store, workspace: Uuid, relative: &str, args: &Value) ->
                     continue;
                 }
             }
-            if let Ok(entries) = fs::read_dir(&path) {
-                for entry in entries.flatten() {
-                    stack.push(entry.path());
+            let entries = match fs::read_dir(&path) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    if is_start {
+                        return Err(format!("Could not read directory: {err}"));
+                    }
+                    record_walk_error(&root, &path, err, &mut error_count, &mut errors);
+                    continue;
+                }
+            };
+            for entry in entries {
+                match entry {
+                    Ok(entry) => stack.push((entry.path(), false)),
+                    Err(err) => {
+                        record_walk_error(&root, &path, err, &mut error_count, &mut errors);
+                    }
                 }
             }
             continue;
         }
-        if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        if !meta.is_file() {
             continue;
         }
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        if bytes.contains(&0) {
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
         let rel = path
             .strip_prefix(&root)
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
+        match visit(&path, &rel, &meta) {
+            Ok(true) => {}
+            Ok(false) => {
+                truncated = true;
+                break;
+            }
+            Err(err) => {
+                if is_start {
+                    return Err(err);
+                }
+                record_walk_error(&root, &path, err, &mut error_count, &mut errors);
+            }
+        }
+    }
+    Ok(WalkOutcome {
+        truncated,
+        error_count,
+        errors,
+    })
+}
+
+fn local_search(store: &Store, workspace: Uuid, relative: &str, args: &Value) -> Result<Value> {
+    let query = args["query"]
+        .as_str()
+        .filter(|q| !q.is_empty())
+        .ok_or("A non-empty search query is required.")?;
+    let case_sensitive = args["caseSensitive"].as_bool().unwrap_or(false);
+    let needle = if case_sensitive {
+        query.to_owned()
+    } else {
+        query.to_ascii_lowercase()
+    };
+    let mut matches = Vec::new();
+    const MAX_MATCHES: usize = 50;
+    const MAX_FILE_BYTES: u64 = 1024 * 1024;
+    let outcome = walk_workspace_files(store, workspace, relative, |path, rel, meta| {
+        if matches.len() >= MAX_MATCHES {
+            return Ok(false);
+        }
+        if meta.len() > MAX_FILE_BYTES {
+            return Ok(true);
+        }
+        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        if bytes.contains(&0) {
+            return Ok(true);
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Ok(true);
+        };
         for (idx, line) in text.lines().enumerate() {
             let matched = if case_sensitive {
                 line.contains(&needle)
@@ -3301,16 +3382,23 @@ fn local_search(store: &Store, workspace: Uuid, relative: &str, args: &Value) ->
                 line.to_ascii_lowercase().contains(&needle)
             };
             if matched {
+                if matches.len() >= MAX_MATCHES {
+                    return Ok(false);
+                }
                 let snippet: String = line.trim().chars().take(200).collect();
                 matches.push(json!({"path": rel, "line": idx + 1, "text": snippet}));
-                if matches.len() >= MAX_MATCHES {
-                    truncated = true;
-                    break;
-                }
             }
         }
-    }
-    Ok(json!({"matches": matches, "truncated": truncated}))
+        Ok(true)
+    })?;
+    let partial = outcome.truncated || outcome.error_count > 0;
+    Ok(json!({
+        "matches": matches,
+        "truncated": outcome.truncated,
+        "partial": partial,
+        "errorCount": outcome.error_count,
+        "errors": outcome.errors
+    }))
 }
 
 fn save_full_tool_output(output: &str) -> Option<String> {
@@ -3363,55 +3451,28 @@ fn local_glob(store: &Store, workspace: Uuid, relative: &str, args: &Value) -> R
         .ok_or("A glob pattern is required.")?;
     let regex = glob_to_regex(pattern)?;
     let limit = args["limit"].as_u64().unwrap_or(100).clamp(1, 200) as usize;
-    let root = store.resolve(workspace, "", false)?;
-    let start = store.resolve(workspace, relative, false)?;
-    if sensitive_read_path(&start) {
-        return Err("Sensitive path cannot be searched automatically.".into());
-    }
-    let mut stack = vec![start];
     let mut files = Vec::new();
-    let mut truncated = false;
-    while let Some(path) = stack.pop() {
+    let outcome = walk_workspace_files(store, workspace, relative, |_path, rel, _meta| {
         if files.len() >= limit {
-            truncated = true;
-            break;
+            return Ok(false);
         }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || sensitive_read_path(&path) {
-            continue;
-        }
-        if meta.is_dir() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if matches!(
-                    name,
-                    ".git" | "node_modules" | "target" | "dist" | "dist-rust" | "release"
-                ) {
-                    continue;
-                }
+        if regex.is_match(rel) {
+            if files.len() >= limit {
+                return Ok(false);
             }
-            if let Ok(entries) = fs::read_dir(&path) {
-                for entry in entries.flatten() {
-                    stack.push(entry.path());
-                }
-            }
-            continue;
+            files.push(rel.to_owned());
         }
-        if !meta.is_file() {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(&root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        if regex.is_match(&rel) {
-            files.push(rel);
-        }
-    }
+        Ok(true)
+    })?;
     files.sort();
-    Ok(json!({"files": files, "truncated": truncated}))
+    let partial = outcome.truncated || outcome.error_count > 0;
+    Ok(json!({
+        "files": files,
+        "truncated": outcome.truncated,
+        "partial": partial,
+        "errorCount": outcome.error_count,
+        "errors": outcome.errors
+    }))
 }
 
 #[cfg(test)]
@@ -5075,6 +5136,41 @@ mod tests {
         assert!(capped.starts_with("start") && capped.ends_with("end"));
         assert!(capped.contains("[OUTPUT TRUNCATED]"));
         assert_eq!(super::bound_tool_output("short"), "short");
+    }
+
+    #[test]
+    fn local_search_and_glob_surface_missing_start_path_and_report_clean_completion() {
+        let (_temp, runtime, workspace) = fixture();
+        let missing_search = super::local_search(
+            &runtime.store,
+            workspace,
+            "does-not-exist",
+            &json!({"query": "fixture"}),
+        );
+        assert!(missing_search.is_err());
+
+        let missing_glob = super::local_glob(
+            &runtime.store,
+            workspace,
+            "does-not-exist",
+            &json!({"pattern": "*.txt"}),
+        );
+        assert!(missing_glob.is_err());
+
+        let search =
+            super::local_search(&runtime.store, workspace, "", &json!({"query": "fixture"}))
+                .unwrap();
+        assert_eq!(search["partial"], false);
+        assert_eq!(search["truncated"], false);
+        assert_eq!(search["errorCount"], 0);
+        assert_eq!(search["matches"][0]["path"], "example.txt");
+
+        let glob =
+            super::local_glob(&runtime.store, workspace, "", &json!({"pattern": "*.txt"})).unwrap();
+        assert_eq!(glob["partial"], false);
+        assert_eq!(glob["truncated"], false);
+        assert_eq!(glob["errorCount"], 0);
+        assert_eq!(glob["files"], json!(["example.txt"]));
     }
 
     #[test]
