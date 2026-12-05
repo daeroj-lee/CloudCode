@@ -1335,7 +1335,7 @@ mod commit_message_tests {
         let cloud = crate::providers::Provider {
             id: Uuid::new_v4(),
             name: "Cloud".into(),
-            kind: "openai".into(),
+            kind: "compatible".into(),
             base_url: "https://api.openai.com/v1".into(),
             model: "gpt-4o".into(),
         };
@@ -1379,7 +1379,7 @@ mod commit_message_tests {
         let local = crate::providers::Provider {
             id: Uuid::new_v4(),
             name: "Local".into(),
-            kind: "openai".into(),
+            kind: "compatible".into(),
             base_url: local_url,
             model: "qwen2.5-coder".into(),
         };
