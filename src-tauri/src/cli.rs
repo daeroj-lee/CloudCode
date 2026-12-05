@@ -1266,13 +1266,17 @@ mod tests {
                 "echo cloudcode-cli-terminal-ok"
             );
             let mut command = Command::new(execution::shell_executable());
-            command.args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "echo cloudcode-cli-terminal-ok",
-            ]);
+            if cfg!(windows) {
+                command.args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "echo cloudcode-cli-terminal-ok",
+                ]);
+            } else {
+                command.args(["-c", "echo cloudcode-cli-terminal-ok"]);
+            }
             command.current_dir(&context.directory);
             let result = execution::run(
                 command,
