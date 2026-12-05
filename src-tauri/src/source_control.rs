@@ -82,6 +82,7 @@ impl Request {
         if ![
             "status",
             "diff",
+            "staged_diff",
             "log",
             "branches",
             "stage",
@@ -669,6 +670,7 @@ pub fn read_local(
         "stash_list" => Ok(json!({"output":read(root,&["stash","list","--format=%H %gd %s"])?})),
         "worktrees" => worktree_list(store, workspace),
         "diff" => diff(root, request),
+        "staged_diff" => staged_diff(root),
         "review" => {
             let base = request
                 .base
@@ -788,6 +790,21 @@ fn diff(root: &Path, request: &Request) -> Result<Value> {
     Ok(
         json!({"output":if more{format!("{body}\n{NOTICE}")}else{body},"snapshot":snapshot,"lineStart":start,"lineEnd":end,"totalLines":lines.len(),"nextLine":if more{Some(end+1)}else{None},"binary":binary}),
     )
+}
+fn staged_diff(root: &Path) -> Result<Value> {
+    let result = output(
+        root,
+        &["diff", "--cached", "--no-ext-diff", "--no-textconv"],
+        Arc::new(AtomicBool::new(false)),
+    )?;
+    if result.code != 0 {
+        return Err(git_error(root, &result.stderr));
+    }
+    let text = String::from_utf8_lossy(&result.stdout);
+    if text.trim().is_empty() {
+        return Err("Stage at least one change before generating a commit message.".into());
+    }
+    Ok(json!({ "output": crate::execution::bounded(&text, 16000) }))
 }
 fn operation_error(message: &str) -> Result<Value> {
     Err(message.into())
