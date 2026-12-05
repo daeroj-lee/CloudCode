@@ -20,7 +20,7 @@ use std::{
 use tokio::sync::oneshot;
 
 const MAX_ACTIVE_TOOLS: usize = 25;
-const MAX_TOOL_OUTPUT_CHARS: usize = 1500;
+const MAX_TOOL_OUTPUT_CHARS: usize = 4000;
 const MAX_MODEL_TURNS: usize = 128;
 const MAX_STALLED_TOOL_TURNS: usize = 4;
 const AUTO_APPROVE_READS: &str = "cloudcode-auto-approve-workspace-reads";
@@ -46,7 +46,7 @@ const SENSITIVE_READ_NAMES: &[&str] = &[
 const SENSITIVE_READ_SUFFIXES: &[&str] = &[".pem", ".key", ".pfx", ".p12"];
 
 fn workspace_read(name: &str) -> bool {
-    matches!(name, "read_file" | "list_directory")
+    matches!(name, "read_file" | "list_directory" | "search_files")
 }
 
 fn sensitive_read_path(path: &std::path::Path) -> bool {
@@ -85,7 +85,10 @@ fn approval_preference(root: &std::path::Path, key: &str, default: bool) -> bool
 }
 
 fn workspace_action_requires_approval(name: &str) -> bool {
-    matches!(name, "execute_command" | "run_tests" | "write_file")
+    matches!(
+        name,
+        "execute_command" | "run_tests" | "write_file" | "edit_file"
+    )
 }
 
 fn same_history_target(a: &Target, b: &Target) -> bool {
@@ -2499,10 +2502,10 @@ impl Runtime {
                                 local_root.as_deref(),
                             )?;
                             let label = if approved_read.as_ref().is_some_and(Result::is_ok) {
-                                let verb = if call.name == "read_file" {
-                                    "Read"
-                                } else {
-                                    "List"
+                                let verb = match call.name.as_str() {
+                                    "read_file" => "Read",
+                                    "search_files" => "Search",
+                                    _ => "List",
                                 };
                                 format!(
                                     "Auto-approved · {verb} {}",
@@ -2702,7 +2705,7 @@ impl Runtime {
                 let mut observation = json!({"role":"tool","tool_call_id":call.id,"tool_name":call.name,"content":content});
                 if !failed && executed {
                     let evidence = match call.name.as_str() {
-                        "write_file" => Some("edit"),
+                        "write_file" | "edit_file" => Some("edit"),
                         "run_tests" => Some("verify"),
                         "execute_command" => Some("command"),
                         "save_pull_request_draft" => Some("draft"),
@@ -2773,6 +2776,7 @@ fn scoped_tools(registry: Value, plan: bool) -> Vec<ScopedTool> {
                 Some(
                     "read_file"
                         | "list_directory"
+                        | "search_files"
                         | "load_skill"
                         | "search_memory"
                         | "search_web"
@@ -2848,11 +2852,16 @@ fn validate_local_file_path(
     args: &Value,
 ) -> Result<()> {
     if matches!(target, Target::Local)
-        && matches!(name, "read_file" | "list_directory" | "write_file")
+        && matches!(
+            name,
+            "read_file" | "list_directory" | "search_files" | "write_file" | "edit_file"
+        )
     {
-        let path = args["path"]
-            .as_str()
-            .ok_or("A relative workspace path is required.")?;
+        let path = match args["path"].as_str() {
+            Some(path) => path,
+            None if name == "search_files" => "",
+            None => return Err("A relative workspace path is required.".into()),
+        };
         // The Store resolves against the active workspace (the task worktree for issue tasks).
         // The file operation repeats this check after approval.
         store.resolve(workspace, path, name == "write_file")?;
@@ -2888,9 +2897,11 @@ fn native_tools(plan: bool) -> Value {
     tools
 }
 fn workspace_relative_path<'a>(target: &Target, name: &str, args: &'a Value) -> Result<&'a str> {
-    let path = args["path"]
-        .as_str()
-        .ok_or("A relative workspace path is required.")?;
+    let path = match args["path"].as_str() {
+        Some(path) => path,
+        None if name == "search_files" => "",
+        None => return Err("A relative workspace path is required.".into()),
+    };
     // Recover the equivalent relative path for SSH reads. The remote runner still
     // resolves it against the bound root and rejects symlink escapes.
     let relative = match target {
@@ -3018,8 +3029,8 @@ pub fn tool(
     cancel: Arc<AtomicBool>,
     emit: Events,
 ) -> Result<Value> {
-    if plan && !["read_file", "list_directory"].contains(&name) {
-        return Err("Plan Mode allows only reading and listing files.".into());
+    if plan && !["read_file", "list_directory", "search_files"].contains(&name) {
+        return Err("Plan Mode allows only reading, listing, and searching files.".into());
     }
     if name == "execute_command" || name == "run_tests" {
         return execution::execute(
@@ -3033,11 +3044,14 @@ pub fn tool(
     }
     let relative = workspace_relative_path(target, name, args)?;
     // A blank expectation can create a file, but still fails the existing-file fingerprint check.
-    let expected = if name == "write_file" {
+    let expected = if matches!(name, "write_file" | "edit_file") {
         let expected = args["expected"]
             .as_str()
             .ok_or("Expected fingerprint is required.")?;
         Some(if expected.trim().is_empty() {
+            if name == "edit_file" {
+                return Err("Expected fingerprint is required for edit_file.".into());
+            }
             "missing"
         } else {
             expected
@@ -3066,6 +3080,7 @@ pub fn tool(
         "read_file" | "list_directory" => {
             local_read(store, workspace, name, relative, args, |_| Ok(()))
         }
+        "search_files" => local_search(store, workspace, relative, args),
         "write_file" => {
             let file = store.write_file(
                 workspace,
@@ -3074,6 +3089,29 @@ pub fn tool(
                 expected.ok_or("Expected fingerprint is required.")?,
             )?;
             Ok(json!({"saved":relative,"fingerprint":file.fingerprint}))
+        }
+        "edit_file" => {
+            let target_text = args["target"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("Non-empty target text is required.")?;
+            let replacement = args["replacement"]
+                .as_str()
+                .ok_or("Replacement text is required.")?;
+            let expected = expected.ok_or("Expected fingerprint is required.")?;
+            let file = store.read_file_checked(workspace, relative, |_| Ok(()))?;
+            let matches = file.content.match_indices(target_text).count();
+            if matches == 0 {
+                return Err("Target text was not found in the file.".into());
+            }
+            if matches > 1 {
+                return Err(format!(
+                    "Target text matched {matches} times; include more surrounding context so it matches once."
+                ));
+            }
+            let updated = file.content.replacen(target_text, replacement, 1);
+            let saved = store.write_file(workspace, relative, &updated, expected)?;
+            Ok(json!({"saved":relative,"fingerprint":saved.fingerprint}))
         }
         _ => Err("Unknown tool.".into()),
     }
@@ -3115,6 +3153,90 @@ fn local_read(
         }
         _ => Err("Unknown workspace read tool.".into()),
     }
+}
+
+fn local_search(store: &Store, workspace: Uuid, relative: &str, args: &Value) -> Result<Value> {
+    let query = args["query"]
+        .as_str()
+        .filter(|q| !q.is_empty())
+        .ok_or("A non-empty search query is required.")?;
+    let case_sensitive = args["caseSensitive"].as_bool().unwrap_or(false);
+    let needle = if case_sensitive {
+        query.to_owned()
+    } else {
+        query.to_ascii_lowercase()
+    };
+    let root = store.resolve(workspace, "", false)?;
+    let start = store.resolve(workspace, relative, false)?;
+    if sensitive_read_path(&start) {
+        return Err("Sensitive path cannot be searched automatically.".into());
+    }
+    let mut stack = vec![start];
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    const MAX_MATCHES: usize = 50;
+    const MAX_FILE_BYTES: u64 = 1024 * 1024;
+    while let Some(path) = stack.pop() {
+        if matches.len() >= MAX_MATCHES {
+            truncated = true;
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || sensitive_read_path(&path) {
+            continue;
+        }
+        if meta.is_dir() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if matches!(
+                    name,
+                    ".git" | "node_modules" | "target" | "dist" | "dist-rust" | "release"
+                ) {
+                    continue;
+                }
+            }
+            if let Ok(entries) = fs::read_dir(&path) {
+                for entry in entries.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+            continue;
+        }
+        if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (idx, line) in text.lines().enumerate() {
+            let matched = if case_sensitive {
+                line.contains(&needle)
+            } else {
+                line.to_ascii_lowercase().contains(&needle)
+            };
+            if matched {
+                let snippet: String = line.trim().chars().take(200).collect();
+                matches.push(json!({"path": rel, "line": idx + 1, "text": snippet}));
+                if matches.len() >= MAX_MATCHES {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(json!({"matches": matches, "truncated": truncated}))
 }
 
 #[cfg(test)]
@@ -4772,7 +4894,7 @@ mod tests {
 
     #[test]
     fn model_command_output_is_bounded_in_unicode_characters() {
-        let raw = format!("start{}end", "猫".repeat(2000));
+        let raw = format!("start{}end", "猫".repeat(5000));
         let capped = super::bound_tool_output(&raw);
         assert_eq!(capped.chars().count(), super::MAX_TOOL_OUTPUT_CHARS);
         assert!(capped.starts_with("start") && capped.ends_with("end"));
