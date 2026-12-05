@@ -89,9 +89,19 @@ pub fn shell_executable() -> PathBuf {
         PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
             .join("System32/WindowsPowerShell/v1.0/powershell.exe")
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        PathBuf::from("/bin/bash")
+        std::env::var_os("SHELL")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("/bin/zsh"))
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::env::var_os("SHELL")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("/bin/bash"))
     }
 }
 pub fn ssh_args(alias: &str, interactive: bool) -> Vec<String> {

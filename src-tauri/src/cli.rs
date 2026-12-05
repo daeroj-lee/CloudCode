@@ -34,37 +34,61 @@ pub fn resolve(kind: &str) -> Result<(PathBuf, Vec<String>)> {
         return Err("Unsupported CLI provider.".into());
     }
     let (name, override_name, label) = match kind {
+        #[cfg(windows)]
         "codex" => ("codex.exe", "CLOUDCODE_CODEX_PATH", "Codex"),
+        #[cfg(not(windows))]
+        "codex" => ("codex", "CLOUDCODE_CODEX_PATH", "Codex"),
+        #[cfg(windows)]
         "antigravity" => (
             "agy.exe",
             "CLOUDCODE_ANTIGRAVITY_PATH",
             "Google Antigravity",
         ),
+        #[cfg(not(windows))]
+        "antigravity" => (
+            "agy",
+            "CLOUDCODE_ANTIGRAVITY_PATH",
+            "Google Antigravity",
+        ),
+        #[cfg(windows)]
         "claude" => ("claude.exe", "CLOUDCODE_CLAUDE_PATH", "Claude Code"),
+        #[cfg(not(windows))]
+        "claude" => ("claude", "CLOUDCODE_CLAUDE_PATH", "Claude Code"),
+        #[cfg(windows)]
         "grok" => ("grok.exe", "CLOUDCODE_GROK_PATH", "Grok Build"),
+        #[cfg(not(windows))]
+        "grok" => ("grok", "CLOUDCODE_GROK_PATH", "Grok Build"),
         _ => return Err("Unsupported CLI provider.".into()),
     };
     if let Some(value) = std::env::var_os(override_name) {
         let path = PathBuf::from(value);
-        if path.is_absolute()
-            && path.is_file()
-            && path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-        {
+        #[cfg(windows)]
+        let valid_ext = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        #[cfg(not(windows))]
+        let valid_ext = true;
+        if path.is_absolute() && path.is_file() && valid_ext {
             return Ok((path, vec![]));
         }
         return Err(format!(
             "The {override_name} executable override is invalid."
         ));
     }
-    let directories: Vec<PathBuf> = std::env::var_os("PATH")
+    let mut directories: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| {
             std::env::split_paths(&p)
                 .filter(|p| p.is_absolute())
                 .collect()
         })
         .unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    for fallback in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let candidate = PathBuf::from(fallback);
+        if !directories.contains(&candidate) {
+            directories.push(candidate);
+        }
+    }
     for directory in &directories {
         let path = directory.join(name);
         if path.is_file() {
@@ -72,7 +96,8 @@ pub fn resolve(kind: &str) -> Result<(PathBuf, Vec<String>)> {
         }
     }
     if matches!(kind, "claude" | "grok") {
-        if let Some(home) = std::env::var_os("USERPROFILE") {
+        let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        if let Some(home) = std::env::var_os(home_var) {
             let path = PathBuf::from(home).join(".local/bin").join(name);
             if path.is_file() {
                 return Ok((path, vec![]));
@@ -85,16 +110,22 @@ pub fn resolve(kind: &str) -> Result<(PathBuf, Vec<String>)> {
     if kind == "codex" {
         for directory in &directories {
             let script = directory.join("node_modules/@openai/codex/bin/codex.js");
-            if directory.join("codex.cmd").is_file() && script.is_file() {
+            #[cfg(windows)]
+            let wrapper_exists = directory.join("codex.cmd").is_file();
+            #[cfg(not(windows))]
+            let wrapper_exists = directory.join("codex").is_file();
+            let node_name = if cfg!(windows) { "node.exe" } else { "node" };
+            if wrapper_exists && script.is_file() {
                 if let Some(node) = directories
                     .iter()
-                    .map(|d| d.join("node.exe"))
+                    .map(|d| d.join(node_name))
                     .find(|p| p.is_file())
                 {
                     return Ok((node, vec![script.to_string_lossy().into_owned()]));
                 }
             }
         }
+        #[cfg(windows)]
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             let root = PathBuf::from(local).join("OpenAI/Codex/bin");
             if let Ok(entries) = fs::read_dir(root) {
@@ -109,13 +140,23 @@ pub fn resolve(kind: &str) -> Result<(PathBuf, Vec<String>)> {
                 }
             }
         }
-    } else if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let path = PathBuf::from(local).join("agy/bin/agy.exe");
-        if path.is_file() {
-            return Ok((path, vec![]));
+    } else {
+        #[cfg(windows)]
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let path = PathBuf::from(local).join("agy/bin/agy.exe");
+            if path.is_file() {
+                return Ok((path, vec![]));
+            }
+        }
+        #[cfg(not(windows))]
+        if let Some(home) = std::env::var_os("HOME") {
+            let path = PathBuf::from(home).join(".local/bin/agy");
+            if path.is_file() {
+                return Ok((path, vec![]));
+            }
         }
     }
-    Err(if kind=="codex" { "Codex CLI was not found. Install the official @openai/codex package or add codex.exe to PATH, then restart the preview." } else { "Google Antigravity CLI was not found. Install the official CLI or add agy.exe to PATH, then restart the preview." }.into())
+    Err(if kind=="codex" { "Codex CLI was not found. Install the official @openai/codex package or add codex to PATH, then restart." } else { "Google Antigravity CLI was not found. Install the official CLI or add agy to PATH, then restart." }.into())
 }
 pub fn context(root: &Path, provider: &Provider) -> Result<Context> {
     let (executable, prefix) = resolve(&provider.kind)?;

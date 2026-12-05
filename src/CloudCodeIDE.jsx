@@ -14,7 +14,7 @@ import AppTitleBar from './AppTitleBar.tsx';
 import { needsInteractiveSshAuthentication } from './ssh-auth.js';
 import { appendTerminalLines, boundedTerminalContext, defaultPanelSizes, filterByQuery, normalizePanelSizes, normalizePresets, resizePanelSizes } from './workspace-settings.js';
 import { insertTerminalPaste, normalizeTerminalDraft, terminalSubmission } from './terminal-input.js';
-import { Terminal, Folder, FolderPlus, FileCode, Server, Play, Save, MessageSquare, Plus, Trash2, Cpu, ChevronRight, ChevronDown, EyeOff, Focus, Copy, Search, RefreshCw, Pencil, Settings2, PanelLeftClose, PanelLeftOpen, GitBranch } from 'lucide-react';
+import { Terminal, Folder, FolderPlus, FileCode, Server, Play, Save, MessageSquare, MessageSquarePlus, Plus, Trash2, Cpu, ChevronRight, ChevronDown, EyeOff, Focus, Copy, Search, RefreshCw, Pencil, Settings2, PanelLeftClose, PanelLeftOpen, GitBranch } from 'lucide-react';
 
 const OllamaPanel = lazy(() => import('./OllamaPanel.jsx'));
 
@@ -1069,6 +1069,18 @@ export default function CloudCodeIDE({ native = null, approvalReview = null } = 
       setTimeout(() => terminalInputRef.current?.focus(), 0);
     } catch (error) { printToTerminal(error.message, 'error'); }
   };
+  const sendToAi = text => {
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return;
+    setRepositoryChatDraft({ workspaceId: activeWorkspaceId, chatId: activeChatId, text: trimmed });
+    setHiddenPanels(previous => previous.filter(id => id !== 'assistant'));
+    if (workspaceView === 'source') changeWorkspaceView('code');
+  };
+  const sendTerminalToAi = () => {
+    const tail = visibleTerminalOutput.slice(-60).join('\n').trim();
+    if (!tail) return;
+    sendToAi(`\`\`\`\n${tail}\n\`\`\`\n`);
+  };
   const handleTerminalInputKeyDown = event => {
     if (event.ctrlKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === 'c') {
       event.preventDefault();
@@ -1420,9 +1432,15 @@ export default function CloudCodeIDE({ native = null, approvalReview = null } = 
               className="flex-1 w-full p-4 bg-gray-900 text-gray-300 font-mono text-sm resize-none focus:outline-none focus:ring-0 leading-relaxed"
               placeholder="// Start coding here..."
               onKeyDown={(e) => {
-                if (e.ctrlKey && e.key === 's') {
+                if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
                   e.preventDefault();
                   handleSaveFile();
+                } else if ((e.ctrlKey || e.metaKey) && e.key === "'") {
+                  e.preventDefault();
+                  const { selectionStart, selectionEnd, value } = e.currentTarget;
+                  const selected = selectionStart !== selectionEnd ? value.slice(selectionStart, selectionEnd) : '';
+                  const fileName = files.find(file => file.id === activeFileId)?.name || 'file';
+                  if (selected.trim()) sendToAi(`From \`${fileName}\`:\n\`\`\`\n${selected}\n\`\`\`\n`);
                 }
               }}
             />
@@ -1453,6 +1471,7 @@ export default function CloudCodeIDE({ native = null, approvalReview = null } = 
             <div className="terminal-tools">
               <label><Search /><input aria-label="Search terminal output" value={terminalQuery} onChange={event => setTerminalQuery(event.target.value)} placeholder="Find output" /></label>
               {terminalQuery && <span className="terminal-match-count">{visibleTerminalOutput.length}/{terminalOutput.length}</span>}
+              <button type="button" onClick={sendTerminalToAi} disabled={!visibleTerminalOutput.length} title="Send terminal output to AI" aria-label="Send terminal output to AI"><MessageSquarePlus /></button>
               <button type="button" onClick={copyTerminalOutput} title="Copy terminal output" aria-label="Copy terminal output"><Copy /></button>
               <button type="button" onClick={handleClearTerminal} title="Clear terminal" aria-label="Clear terminal"><Trash2 /></button>
               <button type="button" onClick={restartTerminal} disabled={!globalThis.cloudCodeDesktop?.terminalRestart} title="Restart terminal" aria-label="Restart terminal"><RefreshCw /></button>
