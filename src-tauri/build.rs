@@ -98,6 +98,7 @@ fn main() {
             "repository_clone_cancel",
             "repository_open",
             "repository_source",
+            "repository_generate_commit_message",
             "repository_clone_ssh",
             "repository_rebase_list",
             "repository_rebase_preview",
