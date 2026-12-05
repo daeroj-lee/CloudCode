@@ -34,6 +34,7 @@
     "rust:stage:update": "node build/stage-native-update.mjs",
     "rust:production:check": "node build/check-rust-production.mjs",
     "rust:smoke:forge": "electron build/smoke-native-forge.cjs",
+    "rust:smoke:routing": "electron build/smoke-native-routing.cjs",
     "rust:smoke:git-helper": "pnpm rust:test native_git_helper_uses_only_operation_credentials -- --ignored --nocapture",
     "rust:test:remote-clone": "node build/test-remote-clone.mjs",
     "rust:smoke:source": "electron build/smoke-native-source.cjs",

@@ -1108,6 +1108,58 @@ impl Runtime {
         }
         Ok(effective)
     }
+    pub(crate) async fn first_responder_route(
+        &self,
+        messages: &[Value],
+        cancel: Arc<AtomicBool>,
+        emit: Events,
+        private: bool,
+    ) -> Result<Provider> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Task cancelled.".into());
+        }
+        let config = self.router.config()?;
+        let profiles = self.providers()?;
+        config.validate(&profiles)?;
+        let fallback = profiles
+            .iter()
+            .find(|p| Some(p.id) == config.first_responder_id)
+            .filter(|p| crate::autoroute::local(p))
+            .ok_or("Choose a local first-responder model in Unity settings.")?
+            .clone();
+        let allowed = crate::first_responder::candidates(&config, &profiles);
+        let input = crate::first_responder::messages(messages, &allowed);
+        emit(
+            json!({"kind":"route","text":format!("First responder: {} · {}",fallback.name,fallback.model)}),
+        );
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            providers::routing_decision(&fallback, &self.key(fallback.id)?, &input, cancel.clone()),
+        )
+        .await;
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Task cancelled.".into());
+        }
+        if self.router.config()? != config {
+            return Err("Routing settings changed. Retry with the current settings.".into());
+        }
+        let reply = result
+            .ok()
+            .and_then(std::result::Result::ok)
+            .unwrap_or_default();
+        let offline = private || self.local_only()? || config.local_only;
+        let selected = crate::first_responder::resolve(reply, &allowed, &fallback, offline);
+        let selected = crate::first_responder::validate_saved(
+            &selected,
+            &config,
+            &self.providers()?,
+            offline,
+        )?;
+        emit(
+            json!({"kind":"route","text":format!("First responder selected {} · {}",selected.name,selected.model)}),
+        );
+        Ok(selected)
+    }
     pub fn privacy_changed(&self) {
         self.forge_reviews.invalidate_experts();
         if let Ok(runs) = self.runs.lock() {
@@ -1171,12 +1223,32 @@ impl Runtime {
         emit: Events,
         probe: bool,
     ) -> Result<providers::Reply> {
-        let effective = self.effective_provider(provider)?;
+        let original_id = provider.id;
+        let selected = if !probe
+            && provider.kind == "autoroute"
+            && self.router.config()?.first_responder_enabled
+        {
+            self.first_responder_route(
+                messages,
+                cancel.clone(),
+                emit.clone(),
+                provider.model == "auto/offline",
+            )
+            .await?
+        } else {
+            provider.clone()
+        };
+        let effective = self.effective_provider(&selected)?;
         let provider = &effective;
         if provider.kind != "autoroute" {
+            let selected_key = if provider.id != original_id {
+                self.key(provider.id)?
+            } else {
+                key.to_owned()
+            };
             return providers::generate(
                 provider,
-                key,
+                &selected_key,
                 messages,
                 tools,
                 cancel,
@@ -1926,6 +1998,43 @@ impl Runtime {
         emit: Events,
         mut force_expert: bool,
     ) -> Result<()> {
+        let auto = provider.kind == "autoroute";
+        let saved = record
+            .messages
+            .iter()
+            .find_map(|m| m.get("first_responder_route"));
+        let routed = saved.is_some()
+            || auto && !force_expert && self.router.config()?.first_responder_enabled;
+        let provider = if let Some(saved) = saved {
+            let selected: Provider =
+                serde_json::from_value(saved.clone()).map_err(|_| "Invalid saved route.")?;
+            crate::first_responder::validate_saved(
+                &selected,
+                &self.router.config()?,
+                &self.providers()?,
+                record.history_private == Some(true)
+                    || self.local_only()?
+                    || provider.model == "auto/offline"
+                    || self.router.config()?.local_only,
+            )?
+        } else if routed {
+            let mut routing_context = record.prior_messages.clone();
+            routing_context.extend(record.messages.iter().cloned());
+            let selected = self
+                .first_responder_route(
+                    &routing_context,
+                    run.generation.clone(),
+                    emit.clone(),
+                    record.history_private == Some(true) || provider.model == "auto/offline",
+                )
+                .await?;
+            record.messages.push(json!({"role":"system","content":format!("Routing selected {}. Permissions and execution target are unchanged.", selected.name),"first_responder_route":selected}));
+            self.persist_record(record)?;
+            selected
+        } else {
+            provider
+        };
+        let key = if routed { self.key(provider.id)? } else { key };
         let local_root = if matches!(record.target, Target::Local) {
             Some(execution::local_root(&self.store, record.workspace_id)?)
         } else {
@@ -2047,6 +2156,7 @@ impl Runtime {
                     object.remove("windows_action");
                     object.remove("expert_guidance");
                     object.remove("harness_evidence");
+                    object.remove("first_responder_route");
                 }
             }
 
@@ -2113,6 +2223,7 @@ impl Runtime {
             }
             let mut expert = Vec::new();
             let specific_help = !unity_active
+                && !routed
                 && !record.plan
                 && !mcp_local_only
                 && !requested_help
@@ -2146,7 +2257,7 @@ impl Runtime {
                         } else {
                             failure_reason
                         };
-                        if (!specific_help && !config.confirm_before_escalation) || self.approval(record, &run, "unity_escalate",
+                        if (!routed && !specific_help && !config.confirm_before_escalation) || self.approval(record, &run, "unity_escalate",
                             &json!({"reason":reason,"models":[format!("{} · {}",candidate.name,candidate.model)],"escalation":unity.paid_turns_used+1,"limit":config.max_escalations_per_task}), &emit).await? {
                             if run.cancel.load(Ordering::SeqCst) {
                                 return Err("Task cancelled.".into());
@@ -2227,8 +2338,12 @@ impl Runtime {
                 .await
             } else {
                 emit(json!({"kind":"step","step":step+1,"text":"Requesting the next action"}));
-                if unity_active {
-                    let workers = self.router.candidates(&self.providers()?, true)?;
+                if unity_active || routed {
+                    let workers = if unity_active {
+                        self.router.candidates(&self.providers()?, true)?
+                    } else {
+                        vec![provider.clone()]
+                    };
                     self.generate_route(
                         workers,
                         &context,
@@ -3218,6 +3333,318 @@ mod tests {
             kind: "compatible".into(),
             base_url: url,
             model: "fixture".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn first_responder_toggle_specific_override_and_cancellation() {
+        let (_temp, runtime, _) = fixture();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let fast = provider(observed_server(
+            vec![
+                json!({"content":"not valid routing JSON"}),
+                json!({"content":"Simple answer"}),
+            ],
+            Some(calls.clone()),
+        ));
+        let direct = provider(server(vec![json!({"content":"Direct answer"})]));
+        runtime.save_provider(fast.clone(), None).unwrap();
+        runtime.save_provider(direct.clone(), None).unwrap();
+        let config = crate::autoroute::Config {
+            first_responder_enabled: true,
+            first_responder_id: Some(fast.id),
+            provider_ids: vec![direct.id],
+            ..Default::default()
+        };
+        runtime.configure_router(config.clone()).unwrap();
+        let route = runtime
+            .provider(crate::autoroute::UNITY_PROVIDER_ID)
+            .unwrap();
+        let input = [json!({"role":"user","content":"A harmless question"})];
+        let reply = runtime
+            .generate(
+                &direct,
+                "",
+                &input,
+                json!([]),
+                Default::default(),
+                Arc::new(|_| {}),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.content, "Direct answer");
+        assert!(calls.lock().unwrap().is_empty());
+        let reply = runtime
+            .generate(
+                &route,
+                "",
+                &input,
+                json!([]),
+                Default::default(),
+                Arc::new(|_| {}),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.content, "Simple answer");
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert!(calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|m| m["tools"].is_null() || m["tools"] == json!([])));
+        let cancelled = Arc::new(AtomicBool::new(true));
+        assert!(runtime
+            .first_responder_route(&input, cancelled, Arc::new(|_| {}), false)
+            .await
+            .is_err());
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        runtime
+            .configure_router(crate::autoroute::Config {
+                first_responder_enabled: false,
+                ..config
+            })
+            .unwrap();
+        assert!(!runtime.router.config().unwrap().first_responder_enabled);
+    }
+
+    #[tokio::test]
+    async fn first_responder_unity_requires_expert_consent_and_offline_makes_zero_expert_calls() {
+        use crate::autoroute::{UNITY_OFFLINE_PROVIDER_ID, UNITY_PROVIDER_ID};
+        use crate::forge_review::{fixture_connection, DraftInput};
+        for offline in [false, true] {
+            let (_temp, initial, _) = fixture();
+            let connection = fixture_connection(initial.store.root());
+            let r = Runtime::open(initial.store.clone()).unwrap();
+            let fast = provider(server(vec![json!({"content":"{\"route\":\"unity\"}"})]));
+            let invalid = json!({"content":"invalid draft"});
+            let worker = provider(server(vec![invalid]));
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let expert = provider(observed_server(
+                vec![json!({"content":"unused"})],
+                Some(calls.clone()),
+            ));
+            for p in [&fast, &worker, &expert] {
+                r.save_provider(p.clone(), None).unwrap();
+            }
+            r.configure_router(crate::autoroute::Config {
+                first_responder_enabled: true,
+                first_responder_id: Some(fast.id),
+                provider_ids: vec![worker.id],
+                expert_provider_ids: vec![expert.id],
+                confirm_before_escalation: false,
+                ..Default::default()
+            })
+            .unwrap();
+            let input = DraftInput {
+                draft_session_id: Uuid::new_v4(),
+                repository: "owner/fixture".into(),
+                kind: "issue".into(),
+                prompt: "Synthetic draft".into(),
+                current_title: String::new(),
+                current_body: String::new(),
+                reference: String::new(),
+            };
+            let result = crate::forge_draft_impl(
+                &r,
+                "main",
+                connection.id,
+                if offline {
+                    UNITY_OFFLINE_PROVIDER_ID
+                } else {
+                    UNITY_PROVIDER_ID
+                },
+                input,
+            )
+            .await;
+            if offline {
+                assert!(result.is_err());
+            } else {
+                let result = result.unwrap();
+                let id = Uuid::parse_str(result["expertReview"]["id"].as_str().unwrap()).unwrap();
+                assert!(calls.lock().unwrap().is_empty());
+                r.forge_reviews.discard("main", id);
+                assert!(crate::forge_confirm_expert_impl(&r, "main", id)
+                    .await
+                    .is_err());
+            }
+            assert!(calls.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_responder_single_act_preserves_approval_and_persists_route() {
+        let (temp, runtime, workspace) = fixture();
+        let fast = provider(server(vec![
+            json!({"content":"invalid decision"}),
+            json!({"tool_calls":[{"index":0,"id":"probe","function":{"name":"cloudcode_probe","arguments":"{\"value\":\"ok\"}"}}]}),
+            json!({"tool_calls":[{"index":0,"id":"write","function":{"name":"write_file","arguments":"{\"path\":\"fast.txt\",\"content\":\"approved\",\"expected\":\"missing\"}"}}]}),
+            json!({"content":"Created the requested file."}),
+        ]));
+        runtime.save_provider(fast.clone(), None).unwrap();
+        runtime
+            .configure_router(crate::autoroute::Config {
+                first_responder_enabled: true,
+                first_responder_id: Some(fast.id),
+                provider_ids: vec![fast.id],
+                ..Default::default()
+            })
+            .unwrap();
+        let route = runtime
+            .provider(crate::autoroute::UNITY_PROVIDER_ID)
+            .unwrap();
+        runtime.mark_verified(&route).unwrap();
+        let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+        let id = runtime
+            .start(
+                workspace,
+                Uuid::nil(),
+                route.id,
+                "Create fast.txt.".into(),
+                false,
+                None,
+                None,
+                Arc::new(move |event| {
+                    let _ = send.send(event);
+                }),
+            )
+            .unwrap();
+        let mut approvals = 0;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(event) = recv.recv().await {
+                if event["kind"] == "error" {
+                    panic!("{event}");
+                }
+                if event["kind"] == "approval" {
+                    assert!(!temp.path().join("project/fast.txt").exists());
+                    assert_eq!(event["tool"], "write_file");
+                    approvals += 1;
+                    runtime
+                        .approve(
+                            id,
+                            Uuid::parse_str(event["approvalId"].as_str().unwrap()).unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                }
+                if event["kind"] == "state" && event["state"] == "completed" {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(approvals, 1);
+        assert_eq!(
+            fs::read_to_string(temp.path().join("project/fast.txt")).unwrap(),
+            "approved"
+        );
+        let record: Record = serde_json::from_slice(&fs::read(runtime.path(id)).unwrap()).unwrap();
+        assert_eq!(record.provider_id, route.id);
+        assert_eq!(
+            record
+                .messages
+                .iter()
+                .filter(|m| m.get("first_responder_route").is_some())
+                .count(),
+            1
+        );
+        runtime.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_responder_unity_act_rejection_and_offline_never_dispatch_expert() {
+        for offline in [false, true] {
+            let (temp, runtime, workspace) = fixture();
+            let fast = provider(server(vec![json!({"content":"{\"route\":\"unity\"}"})]));
+            let worker = provider(server(vec![
+                json!({"tool_calls":[{"index":0,"id":"probe","function":{"name":"cloudcode_probe","arguments":"{\"value\":\"ok\"}"}}]}),
+                json!({"content":"I will now create the requested file."}),
+                json!({"content":"I will now create the requested file."}),
+                json!({"tool_calls":[{"index":0,"id":"write","function":{"name":"write_file","arguments":"{\"path\":\"done.txt\",\"content\":\"verified\",\"expected\":\"missing\"}"}}]}),
+                json!({"content":"Created done.txt."}),
+            ]));
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let expert = provider(observed_server(
+                vec![json!({"content":"unused"})],
+                Some(calls.clone()),
+            ));
+            for p in [&fast, &worker, &expert] {
+                runtime.save_provider(p.clone(), None).unwrap();
+            }
+            runtime
+                .configure_router(crate::autoroute::Config {
+                    first_responder_enabled: true,
+                    first_responder_id: Some(fast.id),
+                    provider_ids: vec![worker.id],
+                    expert_provider_ids: vec![expert.id],
+                    confirm_before_escalation: false,
+                    ..Default::default()
+                })
+                .unwrap();
+            let route = runtime
+                .provider(if offline {
+                    crate::autoroute::UNITY_OFFLINE_PROVIDER_ID
+                } else {
+                    crate::autoroute::UNITY_PROVIDER_ID
+                })
+                .unwrap();
+            runtime.mark_verified(&route).unwrap();
+            let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+            let id = runtime
+                .start(
+                    workspace,
+                    Uuid::nil(),
+                    route.id,
+                    "Create done.txt.".into(),
+                    false,
+                    None,
+                    None,
+                    Arc::new(move |event| {
+                        let _ = send.send(event);
+                    }),
+                )
+                .unwrap();
+            let mut cards = Vec::new();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while let Some(event) = recv.recv().await {
+                    if event["kind"] == "error" {
+                        panic!("{event}");
+                    }
+                    if event["kind"] == "approval" {
+                        assert!(calls.lock().unwrap().is_empty());
+                        let tool = event["tool"].as_str().unwrap();
+                        cards.push(tool.to_owned());
+                        runtime
+                            .approve(
+                                id,
+                                Uuid::parse_str(event["approvalId"].as_str().unwrap()).unwrap(),
+                                tool != "unity_escalate",
+                            )
+                            .unwrap();
+                    }
+                    if event["kind"] == "state" && event["state"] == "completed" {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                cards,
+                if offline {
+                    vec!["write_file"]
+                } else {
+                    vec!["unity_escalate", "write_file"]
+                }
+            );
+            assert!(calls.lock().unwrap().is_empty());
+            assert_eq!(
+                fs::read_to_string(temp.path().join("project/done.txt")).unwrap(),
+                "verified"
+            );
+            runtime.shutdown();
         }
     }
 

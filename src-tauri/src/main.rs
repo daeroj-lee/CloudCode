@@ -9,6 +9,7 @@ mod comfy;
 mod companion;
 mod companion_geometry;
 mod execution;
+mod first_responder;
 mod forge;
 mod forge_review;
 mod git_credential;

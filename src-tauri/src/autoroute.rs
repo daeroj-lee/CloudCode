@@ -21,9 +21,13 @@ use std::{
 pub(crate) const ALL_ROUTES_COOLING: &str =
     "All selected Autoroute models are in retry cooldown. Wait briefly, then retry.";
 const IDLE: Duration = Duration::from_secs(300);
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub first_responder_enabled: bool,
+    #[serde(default)]
+    pub first_responder_id: Option<Uuid>,
     pub provider_ids: Vec<Uuid>,
     pub local_only: bool,
     #[serde(default)]
@@ -42,6 +46,8 @@ fn default_confirmation() -> bool {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            first_responder_enabled: false,
+            first_responder_id: None,
             provider_ids: Vec::new(),
             local_only: false,
             expert_provider_ids: Vec::new(),
@@ -179,6 +185,19 @@ pub struct Candidate {
 }
 impl Config {
     pub fn validate(&self, profiles: &[Provider]) -> Result<()> {
+        if self.first_responder_enabled && self.first_responder_id.is_none() {
+            return Err("Choose a local model before enabling the first-responder agent.".into());
+        }
+        if let Some(id) = self.first_responder_id {
+            let responder = profiles
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or("The first-responder connection no longer exists.")?;
+            responder.validate()?;
+            if !local(responder) || responder.kind == "autoroute" {
+                return Err("Choose a local saved model for the first responder.".into());
+            }
+        }
         let mut seen = HashSet::new();
         if self.max_escalations_per_task > 5 {
             return Err("Unity Agent allows at most five escalations per task.".into());

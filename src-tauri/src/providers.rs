@@ -421,6 +421,33 @@ pub async fn stream(
     stream_with_format(provider, key, messages, tools, cancel, emit, probe, None).await
 }
 
+pub async fn routing_decision(
+    provider: &Provider,
+    key: &str,
+    messages: &[Value],
+    cancel: Arc<AtomicBool>,
+) -> Result<Reply> {
+    let format = (provider.kind == "ollama").then(|| {
+        json!({
+            "type":"object", "properties":{
+                "route":{"type":"string","enum":["single","unity"]},
+                "provider_id":{"type":"string"}
+            },"required":["route"],"additionalProperties":false
+        })
+    });
+    stream_with_format(
+        provider,
+        key,
+        messages,
+        json!([]),
+        cancel,
+        Arc::new(|_| {}),
+        true,
+        format,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_with_format(
     provider: &Provider,

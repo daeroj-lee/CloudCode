@@ -356,9 +356,13 @@ async fn forge_draft_impl(r: &crate::agent::Runtime, window: &str, connection_id
     let config = r.router.config()?;
     let profiles = r.providers()?;
     config.validate(&profiles)?;
-    let workers = config.candidates_for(&profiles, Role::Worker, true);
-    if workers.is_empty() { return Err("Add a connected local Worker in Unity settings.".into()); }
     let cancellation = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let selected = if config.first_responder_enabled {
+        Some(r.first_responder_route(&messages, cancellation.clone(), Arc::new(|_| {}), provider.id == autoroute::UNITY_OFFLINE_PROVIDER_ID).await?)
+    } else { None };
+    let single = selected.as_ref().is_some_and(|p| p.kind != "autoroute");
+    let workers = if single { selected.into_iter().collect() } else { config.candidates_for(&profiles, Role::Worker, true) };
+    if workers.is_empty() { return Err("Add a connected local Worker in Unity settings.".into()); }
     let attempt = tokio::time::timeout(std::time::Duration::from_secs(120), async {
         for worker in workers {
             if revision != r.forge_reviews.revision() { return Err("Unity settings changed. Generate the draft again.".into()); }
@@ -374,7 +378,7 @@ async fn forge_draft_impl(r: &crate::agent::Runtime, window: &str, connection_id
         Ok(result) => { result?; }
         Err(_) => cancellation.store(true, Ordering::SeqCst),
     }
-    if provider.id == autoroute::UNITY_OFFLINE_PROVIDER_ID || r.local_only()? || config.local_only || config.max_escalations_per_task == 0 {
+    if single || provider.id == autoroute::UNITY_OFFLINE_PROVIDER_ID || r.local_only()? || config.local_only || config.max_escalations_per_task == 0 {
         return Err("Unity’s local Workers did not produce a valid draft. Your text was preserved.".into());
     }
     let current = r.forge.connection(connection.id)?;
