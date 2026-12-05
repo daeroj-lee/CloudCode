@@ -72,6 +72,14 @@ xattr -dr com.apple.quarantine "/Applications/CloudCode Local.app"
 open "/Applications/CloudCode Local.app"
 ```
 
+macOS builds omit Windows-only `vendor/obscura/win32-x64` resources (`build.win.extraResources` in `package.json`), reserve left titlebar clearance for macOS traffic lights, and show `Cmd+` shortcut labels in menus. The Rust backend (`src-tauri`) also includes macOS Keychain support (`keyring` `apple-native`), `$SHELL` / `/bin/zsh` shell fallback, and Unix CLI discovery (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`).
+
+## Quick send to AI and UI polish
+
+- **Editor to AI**: Select code in the editor and press `Cmd+'` (macOS) or `Ctrl+'` (Windows/Linux) to send the snippet to the AI Assistant composer and reveal the assistant panel if hidden. `Cmd+S` / `Ctrl+S` saves the active file.
+- **Terminal to AI**: Click the **Send terminal output to AI** button in the Terminal toolbar to send up to the last 60 visible terminal lines to the AI Assistant composer.
+- **Consistent theme chrome**: Panel menus, dialogs, and native settings use the `--cc-*` theme tokens across Graphite, Dark, and Light themes, with grouped native settings sections (**Models and agents**, **Workspace and integrations**, and **App and system**).
+
 ## Native release verification
 
 Use Windows with Python, the Rust MSVC toolchain, the Visual Studio C++ build tools, a Windows SDK, and WebView2. A production run also needs the installed Rust CloudCode app for comparison, saved local Ollama and Groq connections for the live model probe, and an authorized OpenSSH alias for the disposable remote editor fixture.
