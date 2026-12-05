@@ -1102,6 +1102,125 @@ async fn repository_source(
     result
 }
 
+async fn generate_commit_message_impl(
+    runtime: &crate::agent::Runtime,
+    workspace: Uuid,
+    provider_id: Option<&str>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<serde_json::Value> {
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+    let store = runtime.store.clone();
+    let forge = runtime.forge.clone();
+    let diff = blocking(move || {
+        crate::source_control::read_local(
+            &store,
+            &forge,
+            workspace,
+            &crate::source_control::Request {
+                action: "staged_diff".into(),
+                file: None,
+                staged: true,
+                message: None,
+                name: None,
+                email: None,
+                branch: None,
+                base: None,
+                task_id: None,
+                line_start: None,
+                line_end: None,
+                snapshot: None,
+                expected_snapshot: None,
+            },
+        )
+    })
+    .await?;
+    let diff_text = diff["output"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("Stage at least one change before generating a commit message.")?;
+    let local_only = runtime.local_only()? || runtime.router.config()?.local_only;
+    let provider = match provider_id {
+        Some(pid) => {
+            let p = runtime.provider(id(pid)?)?;
+            if local_only && p.kind != "autoroute" && !crate::autoroute::local(&p) {
+                return Err("Local-only mode blocks this cloud or CLI provider. Select a local connection or explicitly disable local-only mode.".into());
+            }
+            p
+        }
+        None => {
+            let providers = runtime.providers()?;
+            if runtime
+                .router
+                .candidates(&providers, true)
+                .is_ok_and(|c| !c.is_empty())
+            {
+                crate::providers::Provider {
+                    id: Uuid::nil(),
+                    name: "Autoroute".into(),
+                    kind: "autoroute".into(),
+                    base_url: String::new(),
+                    model: "auto/coding".into(),
+                }
+            } else {
+                providers
+                    .into_iter()
+                    .find(|p| {
+                        !p.model.trim().is_empty() && (!local_only || crate::autoroute::local(p))
+                    })
+                    .ok_or(if local_only {
+                        "Local-only mode is enabled. Configure a local AI provider with a model before generating commit messages."
+                    } else {
+                        "Save an AI provider with a model before generating commit messages."
+                    })?
+            }
+        }
+    };
+    let key = if provider.kind == "autoroute" {
+        String::new()
+    } else {
+        runtime.key(provider.id)?
+    };
+    let messages = vec![
+        json!({
+            "role": "system",
+            "content": "Generate a concise, accurate Git commit message (imperative subject line <= 72 chars, optional short bullet body) for the staged diff. Return only the commit message text with no markdown fences or extra commentary."
+        }),
+        json!({
+            "role": "user",
+            "content": format!("Staged diff:\n{diff_text}")
+        }),
+    ];
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        runtime.generate(
+            &provider,
+            &key,
+            &messages,
+            json!([]),
+            cancel.clone(),
+            Arc::new(|_| {}),
+            false,
+        ),
+    )
+    .await;
+    let reply = match reply {
+        Ok(res) => res?,
+        Err(_) => {
+            cancel.store(true, Ordering::SeqCst);
+            return Err("Commit message generation timed out.".into());
+        }
+    };
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Commit message generation cancelled.".into());
+    }
+    let message = reply.content.trim().trim_matches('`').trim().to_owned();
+    if message.is_empty() {
+        return Err("Provider returned an empty commit message.".into());
+    }
+    Ok(json!({ "message": message }))
+}
+
 #[tauri::command]
 async fn repository_generate_commit_message(
     state: tauri::State<'_, NativeRuntime>,
@@ -1110,8 +1229,6 @@ async fn repository_generate_commit_message(
     provider_id: Option<String>,
     operation_id: Option<String>,
 ) -> Result<serde_json::Value> {
-    use serde_json::json;
-    use std::sync::atomic::Ordering;
     let runtime = runtime(&state)?;
     let workspace = id(&workspace_id)?;
     if crate::legacy::bindings(&runtime.store)?
@@ -1128,103 +1245,180 @@ async fn repository_generate_commit_message(
     let cancel = runtime
         .forge
         .clone_begin(operation, window.label().into())?;
-    let outcome = async {
-        let store = runtime.store.clone();
-        let forge = runtime.forge.clone();
-        let diff = blocking(move || {
-            crate::source_control::read_local(
-                &store,
-                &forge,
-                workspace,
-                &crate::source_control::Request {
-                    action: "staged_diff".into(),
-                    file: None,
-                    staged: true,
-                    message: None,
-                    name: None,
-                    email: None,
-                    branch: None,
-                    base: None,
-                    task_id: None,
-                    line_start: None,
-                    line_end: None,
-                    snapshot: None,
-                    expected_snapshot: None,
-                },
-            )
-        })
-        .await?;
-        let diff_text = diff["output"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or("Stage at least one change before generating a commit message.")?;
-        let provider = match provider_id.as_deref() {
-            Some(pid) => runtime.provider(id(pid)?)?,
-            None => {
-                let providers = runtime.providers()?;
-                if runtime.router.candidates(&providers, true).is_ok_and(|c| !c.is_empty()) {
-                    crate::providers::Provider {
-                        id: Uuid::nil(),
-                        name: "Autoroute".into(),
-                        kind: "autoroute".into(),
-                        base_url: String::new(),
-                        model: "auto/coding".into(),
-                    }
-                } else {
-                    providers
-                        .into_iter()
-                        .find(|p| !p.model.trim().is_empty())
-                        .ok_or("Save an AI provider with a model before generating commit messages.")?
-                }
-            }
-        };
-        let key = if provider.kind == "autoroute" {
-            String::new()
-        } else {
-            runtime.key(provider.id)?
-        };
-        let messages = vec![
-            json!({
-                "role": "system",
-                "content": "Generate a concise, accurate Git commit message (imperative subject line <= 72 chars, optional short bullet body) for the staged diff. Return only the commit message text with no markdown fences or extra commentary."
-            }),
-            json!({
-                "role": "user",
-                "content": format!("Staged diff:\n{diff_text}")
-            }),
-        ];
-        let reply = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            runtime.generate(
-                &provider,
-                &key,
-                &messages,
-                json!([]),
-                cancel.clone(),
-                Arc::new(|_| {}),
-                false,
-            ),
-        )
-        .await;
-        let reply = match reply {
-            Ok(res) => res?,
-            Err(_) => {
-                cancel.store(true, Ordering::SeqCst);
-                return Err("Commit message generation timed out.".into());
-            }
-        };
-        if cancel.load(Ordering::SeqCst) {
-            return Err("Commit message generation cancelled.".into());
-        }
-        let message = reply.content.trim().trim_matches('`').trim().to_owned();
-        if message.is_empty() {
-            return Err("Provider returned an empty commit message.".into());
-        }
-        Ok(json!({ "message": message }))
-    }
-    .await;
+    let outcome =
+        generate_commit_message_impl(&runtime, workspace, provider_id.as_deref(), cancel).await;
     runtime.forge.clone_finish(operation);
     outcome
+}
+
+#[cfg(test)]
+mod commit_message_tests {
+    use super::generate_commit_message_impl;
+    use serde_json::json;
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::process::Command;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    fn mock_openai_server(message: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reply = message.to_owned();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&req[..pos]);
+                    let len: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            l.to_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|s| s.trim().parse().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if req.len() >= pos + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let body = json!({
+                "choices": [{ "message": { "content": reply } }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).unwrap();
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn local_only_commit_message_never_selects_or_contacts_cloud_provider() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        assert!(Command::new("git")
+            .arg("init")
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(repo.join("hello.txt"), "hello world\n").unwrap();
+        assert!(Command::new("git")
+            .args(["add", "hello.txt"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+
+        let store = Arc::new(crate::store::Store::open(root.path().join("profile")).unwrap());
+        let workspace = store.add_workspace(repo).unwrap().id;
+        let runtime = Arc::new(crate::agent::Runtime::open(store.clone()).unwrap());
+
+        let cloud = crate::providers::Provider {
+            id: Uuid::new_v4(),
+            name: "Cloud".into(),
+            kind: "openai".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-4o".into(),
+        };
+        runtime
+            .save_provider(cloud.clone(), Some("sk-test".into()))
+            .unwrap();
+
+        fs::write(
+            store.root().join("ide-settings.json"),
+            json!({ "cloudcode-local-only": true }).to_string(),
+        )
+        .unwrap();
+
+        let err = generate_commit_message_impl(
+            &runtime,
+            workspace,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("Local-only mode"), "unexpected error: {err}");
+
+        let cloud_id = cloud.id.to_string();
+        let explicit_err = generate_commit_message_impl(
+            &runtime,
+            workspace,
+            Some(&cloud_id),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            explicit_err.contains("Local-only mode"),
+            "unexpected error: {explicit_err}"
+        );
+
+        fs::remove_file(store.root().join("ide-settings.json")).unwrap();
+
+        let local_url = mock_openai_server("feat: add hello fixture");
+        let local = crate::providers::Provider {
+            id: Uuid::new_v4(),
+            name: "Local".into(),
+            kind: "openai".into(),
+            base_url: local_url,
+            model: "qwen2.5-coder".into(),
+        };
+        runtime.save_provider(local.clone(), None).unwrap();
+        runtime
+            .configure_router(crate::autoroute::Config {
+                enabled: true,
+                local_only: true,
+                provider_ids: vec![cloud.id],
+                expert_provider_ids: vec![],
+                max_paid_turns: 0,
+                max_escalations_per_task: 0,
+            })
+            .unwrap();
+
+        let explicit_router_err = generate_commit_message_impl(
+            &runtime,
+            workspace,
+            Some(&cloud_id),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            explicit_router_err.contains("Local-only mode"),
+            "unexpected error: {explicit_router_err}"
+        );
+
+        let result = generate_commit_message_impl(
+            &runtime,
+            workspace,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["message"], "feat: add hello fixture");
+    }
 }
 
 #[tauri::command]
