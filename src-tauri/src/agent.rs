@@ -1142,6 +1142,11 @@ impl Runtime {
         emit(
             json!({"kind":"route","text":format!("First responder: {} · {}",fallback.name,fallback.model)}),
         );
+        providers::prepare_routing_model(&fallback, &self.key(fallback.id)?, cancel.clone())
+            .await?;
+        if self.router.config()? != config || cancel.load(Ordering::SeqCst) {
+            return Err("Routing cancelled or settings changed during model loading.".into());
+        }
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(15),
             providers::routing_decision(&fallback, &self.key(fallback.id)?, &input, cancel.clone()),
@@ -8197,6 +8202,7 @@ mod live_activity {
         ];
 
         let http = reqwest::Client::new();
+        let mut failed_models = Vec::new();
         for (label, base_url, model) in targets {
             // Unload model to force cold start before first request
             let _ = http
@@ -8224,12 +8230,24 @@ mod live_activity {
                 } else {
                     ""
                 };
+                providers::prepare_routing_model(&p, key, Default::default())
+                    .await
+                    .expect(
+                        "Selected routing model must load within its separate cold-start budget",
+                    );
+                let load_elapsed = started.elapsed();
+                let decision_started = Instant::now();
                 let reply = tokio::time::timeout(
-                    Duration::from_secs(60),
+                    Duration::from_secs(15),
                     providers::routing_decision(&p, key, &input, Default::default()),
                 )
                 .await;
-                let elapsed = started.elapsed();
+                let elapsed = decision_started.elapsed();
+                eprintln!(
+                    "[{label}] model_load_ms={} decision_ms={}",
+                    load_elapsed.as_millis(),
+                    elapsed.as_millis()
+                );
                 let raw = match reply {
                     Ok(Ok(r)) => r,
                     Ok(Err(e)) => {
@@ -8277,8 +8295,15 @@ mod live_activity {
                 );
             }
             eprintln!("[{label}] routing quality score: {matched}/{}", cases.len());
+            if matched != cases.len() {
+                failed_models.push(label);
+            }
             mini_p.model = model.into();
         }
+        assert!(
+            failed_models.is_empty(),
+            "Routing qualification failed: {failed_models:?}"
+        );
     }
 }
 

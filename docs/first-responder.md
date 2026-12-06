@@ -4,7 +4,7 @@ The optional first-responder agent chooses between one local saved model and the
 
 In Unity settings, choose a saved local model under **Local first responder**, enable **Automatically choose one model or Unity**, and save. Select Unity or Unity Offline for the action. An explicit specific-model selection bypasses this agent. Turning the switch off uses Unity directly; saved task routes remain attached to their original runs.
 
-The first responder sees a bounded summary of the four most recent user/assistant messages, plus the names and IDs of the allowed local models. It receives no executable tools. Its decision has a 15-second timeout and a short output budget. Ollama receives a JSON schema with thinking disabled. No model is installed automatically.
+The first responder sees the current task and a bounded summary of recent user/assistant messages, plus the names and IDs of the allowed local models. It receives no executable tools. Before classification, Ollama may load the selected model for up to 60 seconds, with cancellation and a completed-loading confirmation. Warm-up uses the same 8K context size as classification to avoid repeated context-size reloads. The decision itself retains its separate 15-second timeout and short output budget. Ollama receives a JSON schema with thinking disabled and a two-minute keep-alive. No model is installed automatically or globally unloaded by this runtime path.
 
 - `single`: use the first responder itself or a configured local Worker for the run, without automatic Expert escalation.
 - `unity`: use the existing local Workers and Expert escalation workflow. Workspace Expert dispatch requires approval even if the ordinary Unity confirmation setting is off.
