@@ -58,6 +58,8 @@ fn main() {
             "agent_steer",
             "agent_approve",
             "agent_records",
+            "agent_context_status",
+            "agent_compact",
             "agent_chat_history",
             "terminal_list",
             "runtime_active",

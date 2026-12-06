@@ -24,13 +24,14 @@ import UnityModePicker, { isUnityProvider, modeForProvider, unityRoute, useAiMod
 import type { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 
-import { nativeRuntime as api, type NativeProvider, type NativeTarget, type NativeSession, type NativeRunSummary, type NativeEvent, type NativeActivity, type NativeSkillDraft, type AgentContextSelection, type ApprovalReview } from './desktop/native-runtime';
+import { nativeRuntime as api, type NativeProvider, type NativeTarget, type NativeSession, type NativeRunSummary, type NativeEvent, type NativeActivity, type NativeSkillDraft, type AgentContextSelection, type ApprovalReview, type ContextStatus } from './desktop/native-runtime';
 
 const blank = (): NativeProvider => ({ id: crypto.randomUUID(), name: 'Local Ollama', kind: 'ollama', baseUrl: 'http://127.0.0.1:11434', model: '' });
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const readApprovalKey = 'cloudcode-auto-approve-workspace-reads';
 const workspaceApprovalKey = 'cloudcode-auto-approve-all-workspace-actions';
+const autoCompactionKey = 'cloudcode-auto-compaction';
 const appPreferences = (globalThis as typeof globalThis & {
   cloudCodeStorage?: { getItem: (key: string) => string | null; setItem: (key: string, value: string) => Promise<void> };
 });
@@ -79,7 +80,7 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
 
   const [otherChatActive, setOtherChatActive] = useState(false);
   const [agentContext,setAgentContext]=useState<AgentContextSelection|null>(null);
-  const [composerMenu, setComposerMenu] = useState<'model' | 'agent' | 'skills' | 'plan' | 'more' | null>(null);
+  const [composerMenu, setComposerMenu] = useState<'model' | 'agent' | 'skills' | 'plan' | 'more' | 'context' | null>(null);
   const composerRef = useRef<HTMLDivElement>(null);
   const menuTrigger = useRef<HTMLButtonElement | null>(null);
   const providerPanel = useRef<HTMLElement>(null);
@@ -102,7 +103,7 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
     document.addEventListener('pointerdown', dismiss);
     return () => document.removeEventListener('pointerdown', dismiss);
   }, [composerMenu]);
-  useEffect(() => { setComposerMenu(null); }, [workspaceId, chatId]);
+  useEffect(() => { setComposerMenu(null); setCompactionExpanded(false); setCheckpointOpen(false); }, [workspaceId, chatId]);
   useEffect(() => {
     const show = () => setComposerMenu('agent');
     window.addEventListener('cloudcode-open-agent-settings', show);
@@ -177,6 +178,51 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
     () => appPreferences.cloudCodeStorage?.getItem(workspaceApprovalKey) === 'true'
   );
   const [savingApprovalPreference, setSavingApprovalPreference] = useState(false);
+  const [contextStatus, setContextStatus] = useState<ContextStatus | null>(null);
+  const [compacting, setCompacting] = useState(false);
+  const [compactionExpanded, setCompactionExpanded] = useState(false);
+  const [checkpointOpen, setCheckpointOpen] = useState(false);
+  const [autoCompact, setAutoCompact] = useState(() => {
+    const value = appPreferences.cloudCodeStorage?.getItem(autoCompactionKey);
+    return value == null || value !== 'false';
+  });
+  const targetContextRunId = runId || resumeId || runs[runs.length - 1]?.id || undefined;
+  useEffect(() => {
+    let alive = true;
+    void api.contextStatus(workspaceId, chatId, targetContextRunId, profile.id).then(status => {
+      if (alive) {
+        setContextStatus(status);
+        setAutoCompact(status.autoCompact);
+      }
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [workspaceId, chatId, targetContextRunId, profile.id, composerMenu, runs.length]);
+  const toggleAutoCompaction = async (enabled: boolean) => {
+    setSavingApprovalPreference(true);
+    try {
+      const storage = appPreferences.cloudCodeStorage;
+      if (storage) await storage.setItem(autoCompactionKey, String(enabled));
+      else await invoke('ide_setting_write', { key: autoCompactionKey, value: String(enabled) });
+      setAutoCompact(enabled);
+      setContextStatus(current => current ? { ...current, autoCompact: enabled } : current);
+    } catch (error) {
+      setNotice(message(error));
+    } finally {
+      setSavingApprovalPreference(false);
+    }
+  };
+  const runCompact = async () => {
+    setCompacting(true);
+    try {
+      const status = await api.compactConversation(workspaceId, chatId, targetContextRunId, profile.id);
+      setContextStatus(status);
+      setNotice('Earlier conversation compacted.');
+    } catch (error) {
+      setNotice(message(error));
+    } finally {
+      setCompacting(false);
+    }
+  };
   const changeApprovalPreference = async (key: string, enabled: boolean) => {
     setSavingApprovalPreference(true);
     try {
@@ -336,10 +382,11 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
         if (event.kind === 'approval') setApproval(event);
 
         if (event.kind === 'approval-closed') setApproval(null);
+        if (event.kind === 'compaction' && event.status) setContextStatus(event.status);
 
         if(event.activity)setActivity(event.activity);
 
-        if (event.kind === 'state' && ['completed', 'failed', 'cancelled'].includes(event.state || '')) { setRunning(false); setApproval(null); if (event.state === 'completed') { setResumeId(''); setMode('default'); } refreshHistory(value => value + 1); void api.records(workspaceId, chatId).then(value => { if (alive) setRuns(chatId ? value.filter(run => run.chatId === chatId) : value); }).catch(error => { if (alive) setNotice(message(error)); }); }
+        if (event.kind === 'state' && ['completed', 'failed', 'cancelled'].includes(event.state || '')) { setRunning(false); setApproval(null); if (event.state === 'completed') { setResumeId(''); setMode('default'); } refreshHistory(value => value + 1); void api.records(workspaceId, chatId).then(value => { if (alive) setRuns(chatId ? value.filter(run => run.chatId === chatId) : value); }).catch(error => { if (alive) setNotice(message(error)); }); void api.contextStatus(workspaceId, chatId, event.runId || undefined, profile.id).then(status => { if (alive) setContextStatus(status); }).catch(() => {}); }
 
       };
 
@@ -724,6 +771,21 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
           </article>}
         </>} />
       {historyOffset > 0 && <button onClick={() => setHistoryPosition({ scope: historyScope, offset: 0 })}>Latest messages</button>}
+      {contextStatus?.compacted && contextStatus.checkpoint && (
+        <div className="native-compaction-banner rounded-lg border border-white/10 px-3 py-1.5 text-xs">
+          <button
+            type="button"
+            className="cc-btn cc-btn-secondary text-xs"
+            aria-expanded={compactionExpanded}
+            onClick={() => setCompactionExpanded(value => !value)}
+          >
+            Earlier conversation compacted · View summary
+          </button>
+          {compactionExpanded && (
+            <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap text-xs">{contextStatus.checkpoint.summary}</pre>
+          )}
+        </div>
+      )}
     </section>}
     {activity&&running&&<NativeActivityTimeline key={runId} activity={activity} live onStop={()=>void api.cancel(runId).catch(error=>setNotice(message(error)))}/>}
     </div>
@@ -810,6 +872,59 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
       </label>
       <select aria-label="Resume task" disabled={running} value={resumeId} onChange={event => selectResume(event.target.value)}><option value="">New task</option>{runs.slice(-100).map(run => <option key={run.id} value={run.id}>{run.status} · {run.promptPreview}</option>)}</select>
       </div>
+      {composerMenu === 'context' && <div className="native-composer-context space-y-2 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <strong>
+            {contextStatus
+              ? `${contextStatus.estimated ? 'Estimated ' : ''}${contextStatus.percent}% (${contextStatus.usedTokens.toLocaleString()} / ${contextStatus.budgetTokens.toLocaleString()} tokens)`
+              : 'Estimated 0%'}
+          </strong>
+          <small>Auto-compacts at ~{contextStatus?.thresholdPercent ?? 75}%, keeping the latest 6 turns.</small>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="cc-btn cc-btn-secondary"
+            disabled={compacting || running || !runs.length}
+            onClick={() => void runCompact()}
+          >
+            {compacting ? 'Compacting…' : 'Compact conversation'}
+          </button>
+          <button
+            type="button"
+            className="cc-btn cc-btn-secondary"
+            disabled={!contextStatus?.checkpoint}
+            aria-expanded={checkpointOpen}
+            onClick={() => setCheckpointOpen(value => !value)}
+          >
+            View checkpoint
+          </button>
+          <label className="flex items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={autoCompact}
+              disabled={savingApprovalPreference}
+              onChange={event => void toggleAutoCompaction(event.target.checked)}
+            />
+            Automatic compaction
+          </label>
+        </div>
+        {checkpointOpen && contextStatus?.checkpoint && (
+          <div className="max-h-60 space-y-1 overflow-auto rounded-lg border border-white/10 p-2">
+            <div><strong>Objective:</strong> {contextStatus.checkpoint.objective || '—'}</div>
+            <div><strong>Models:</strong> {contextStatus.checkpoint.chosenModels.join(', ') || '—'}</div>
+            {contextStatus.checkpoint.workflowStage && <div><strong>Workflow:</strong> {contextStatus.checkpoint.workflowStage}</div>}
+            <div><strong>Workspace:</strong> {contextStatus.checkpoint.workspace} · {contextStatus.checkpoint.target}</div>
+            {contextStatus.checkpoint.unpublishedPrDraft && <div><strong>Unpublished PR draft:</strong> {contextStatus.checkpoint.unpublishedPrDraft}</div>}
+            {contextStatus.checkpoint.completedActions.length > 0 && <div><strong>Completed:</strong> {contextStatus.checkpoint.completedActions.join('; ')}</div>}
+            {contextStatus.checkpoint.failures.length > 0 && <div><strong>Failures:</strong> {contextStatus.checkpoint.failures.join('; ')}</div>}
+            {contextStatus.checkpoint.verifiedTestResults.length > 0 && <div><strong>Verified tests:</strong> {contextStatus.checkpoint.verifiedTestResults.join('; ')}</div>}
+            {contextStatus.checkpoint.outstandingWork.length > 0 && <div><strong>Outstanding:</strong> {contextStatus.checkpoint.outstandingWork.join('; ')}</div>}
+            {contextStatus.checkpoint.blockers.length > 0 && <div><strong>Blockers:</strong> {contextStatus.checkpoint.blockers.join('; ')}</div>}
+            {contextStatus.checkpoint.privateContext && <div><small>Private context: kept local, not sent to cloud models without permission.</small></div>}
+          </div>
+        )}
+      </div>}
     </div>
     <div className="native-composer-toolbar">
     <NativeAttachmentMenu key={historyScope} chipHost={attachmentChips} onOpen={() => setComposerMenu(null)} disabled={running || busy} imageLoading={imageLoading} images={images} files={attachments}
@@ -822,9 +937,10 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
         ['skills', activeContext?.skills.length ? `Skills ${activeContext.skills.length}` : 'Skills'],
         ['plan', plan ? 'Plan' : 'Act'],
         ['more', 'More'],
+        ['context', contextStatus ? `${contextStatus.estimated ? 'Est. ' : ''}${contextStatus.percent}%` : 'Est. 0%'],
       ] as const).map(([menu, label]) => <button key={menu} type="button"
         className={`cc-btn cc-btn-secondary native-composer-trigger native-composer-${menu}`}
-        aria-label={menu === 'model' ? `Model: ${label}` : menu === 'agent' ? `Agent: ${label}` : label}
+        aria-label={menu === 'model' ? `Model: ${label}` : menu === 'agent' ? `Agent: ${label}` : menu === 'context' ? `Context usage: ${label}` : label}
         title={label} aria-expanded={composerMenu === menu} aria-controls="native-composer-options"
         onClick={event => toggleComposerMenu(menu, event.currentTarget)}><span>{label}</span><span aria-hidden="true">⌄</span></button>)}
     {running ? <div className="native-composer-run"><button disabled={!steering.trim()} onClick={() => void perform(async () => { await api.steer(runId, steering); setSteering(''); setNotice('Direction queued. Generation stops now; an active command finishes before the next step.'); })}>Steer</button><button className="cc-btn cc-btn-primary" onClick={() => void api.cancel(runId).catch(error => setNotice(message(error)))}>Stop</button></div> : <button className="cc-btn cc-btn-primary native-composer-send" disabled={!canSend || !prompt.trim()} onClick={() => void perform(async () => {  setComposerMenu(null); setAnswer(''); setActivity(null); starting.current = true; setRunning(true); try { const persisted=profiles.find(item=>item.id===profile.id);if(!resumeId&&runProfile===profile&&(!persisted||JSON.stringify(persisted)!==JSON.stringify(profile)||key))await save(); const id = await api.start(workspaceId, sessionId||'00000000-0000-0000-0000-000000000000', runProfile.id, attachmentPrompt(prompt,attachments), resumePlan, resumeId, chatId, images, resumeId?undefined:agentContext||undefined); setPrompt(''); setPromptCursor(0); imageSelection.current++;setImages([]);attachmentSelection.current++;setAttachments([]); activeRun.current = id; setRunId(id); setHistoryPosition({ scope: historyScope, offset: 0 }); refreshHistory(value => value + 1); starting.current = false; queued.current.splice(0).filter(event => event.runId === id).forEach(event => handleEvent.current(event)); } catch (error) { starting.current = false; queued.current = []; setRunning(false); throw error; } })}>{completedResume ? 'Completed — choose New task' : resumeId ? 'Resume explicitly' : 'Send task'}</button>}
