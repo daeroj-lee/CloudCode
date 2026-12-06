@@ -1992,10 +1992,10 @@ impl Runtime {
                 })
                 .and_then(|m| m["content"].as_str())
                 .unwrap_or("");
-            run_emit(json!({"kind":"state","state":record.status,"summary":summary}));
             if let Ok(mut runs) = service.runs.lock() {
                 runs.remove(&id);
             }
+            run_emit(json!({"kind":"state","state":record.status,"summary":summary}));
         });
         Ok(id)
     }
@@ -6934,7 +6934,11 @@ mod tests {
         runtime.save_provider(next.clone(), None).unwrap();
         runtime.mark_verified(&next).unwrap();
         let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let observed_runtime = runtime.clone();
         let emit: Events = Arc::new(move |event| {
+            if event["kind"] == "state" && event["state"] == "completed" {
+                assert!(observed_runtime.active(workspace).unwrap().is_none());
+            }
             let _ = send.send(event);
         });
         let terminal = runtime
