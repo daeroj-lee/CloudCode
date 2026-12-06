@@ -126,5 +126,15 @@
     "Apple Silicon measurements are on mini, not the proposed M4 Max laptop.",
     "Windows llama3.1:8b remains unqualified for the 15-second decision budget."
   ],
-  "installedApplicationChanged": false
+  "installedApplicationChanged": false,
+  "ownerAcceptedPolicy": {
+    "firstResponders": [
+      "qwen2.5-coder:1.5b on Windows",
+      "qwen2.5:latest on mini"
+    ],
+    "workerOnly": [
+      "llama3.1:8b on Windows"
+    ],
+    "note": "Owner accepted qualified small routers and retaining 8B as a Worker; installed settings unchanged."
+  }
 }

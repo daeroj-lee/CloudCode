@@ -8204,6 +8204,11 @@ mod live_activity {
         let http = reqwest::Client::new();
         let mut failed_models = Vec::new();
         for (label, base_url, model) in targets {
+            if std::env::var_os("CLOUDCODE_ROUTING_QUALIFIED_ONLY").is_some()
+                && !matches!(model, "qwen2.5-coder:1.5b" | "qwen2.5:latest")
+            {
+                continue;
+            }
             // Unload model to force cold start before first request
             let _ = http
                 .post(format!("{base_url}/api/chat"))
