@@ -4239,6 +4239,9 @@ mod tests {
                     break;
                 }
             }
+            while runtime.active(workspace).unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         })
         .await
         .unwrap();
@@ -4338,6 +4341,9 @@ mod tests {
                     break;
                 }
             }
+            while rt_chg.active(ws_chg).unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         })
         .await
         .unwrap();
@@ -4408,21 +4414,16 @@ mod tests {
             done("ready", "Finished workflow"),
         ]));
         let cloud_calls = Arc::new(Mutex::new(Vec::new()));
-        let cloud = Provider {
-            base_url: observed_server(
-                vec![
-                    probe.clone(),
-                    done("fail", "same blocker"),
-                    done("fail", "same blocker"),
-                    call("run_tests", json!({"command":ok_cmd})),
-                    done("pass", "Verified on resumed cloud review"),
-                ],
-                Some(cloud_calls.clone()),
-            )
-            .replace("http://127.0.0.1", "http://127.0.0.1"),
-            ..provider("http://127.0.0.1:1/v1".into())
-        };
-        // Mark reviewer URL as non-local for workflow_stage consent check by testing explicit cloud address via mock or validate? Note local 127.0.0.1 is autoroute::local, so test pause->resume flow here cleanly:
+        let cloud = provider(observed_server(
+            vec![
+                probe.clone(),
+                done("fail", "same blocker"),
+                done("fail", "same blocker"),
+                call("run_tests", json!({"command":ok_cmd})),
+                done("pass", "Verified on resumed cloud review"),
+            ],
+            Some(cloud_calls.clone()),
+        ));
         rt2.save_provider(local.clone(), None).unwrap();
         rt2.save_provider(cloud.clone(), None).unwrap();
         rt2.configure_router(crate::autoroute::Config {
@@ -4487,6 +4488,9 @@ mod tests {
                 if event["kind"] == "state" && event["state"] != "working" {
                     break;
                 }
+            }
+            while rt2.active(ws2).unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
