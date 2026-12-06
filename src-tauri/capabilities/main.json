@@ -62,6 +62,8 @@
     "allow-agent-steer",
     "allow-agent-approve",
     "allow-agent-records",
+    "allow-agent-context-status",
+    "allow-agent-compact",
     "allow-agent-chat-history",
     "core:event:allow-listen",
     "core:event:allow-unlisten",

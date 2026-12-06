@@ -1,18 +1,42 @@
 #[tauri::command]
-async fn workflow_get(state:tauri::State<'_,NativeRuntime>,workspace_id:String)->Result<crate::workflow::Saved> {
-    let r=runtime(&state)?;let workspace=id(&workspace_id)?;execution::local_root(&r.store,workspace)?;r.workflows.get(workspace)
+async fn workflow_get(
+    state: tauri::State<'_, NativeRuntime>,
+    workspace_id: String,
+) -> Result<crate::workflow::Saved> {
+    let r = runtime(&state)?;
+    let workspace = id(&workspace_id)?;
+    execution::local_root(&r.store, workspace)?;
+    r.workflows.get(workspace)
 }
 #[tauri::command]
-async fn workflow_propose(state:tauri::State<'_,NativeRuntime>,window:tauri::WebviewWindow,workspace_id:String,messages:Vec<crate::workflow::Message>)->Result<crate::workflow::Proposed> {
-    runtime(&state)?.workflow_propose(window.label(),id(&workspace_id)?,messages).await
+async fn workflow_propose(
+    state: tauri::State<'_, NativeRuntime>,
+    window: tauri::WebviewWindow,
+    workspace_id: String,
+    messages: Vec<crate::workflow::Message>,
+) -> Result<crate::workflow::Proposed> {
+    runtime(&state)?
+        .workflow_propose(window.label(), id(&workspace_id)?, messages)
+        .await
 }
 #[tauri::command]
-async fn workflow_save(state:tauri::State<'_,NativeRuntime>,workspace_id:String,saved:crate::workflow::Saved)->Result<crate::workflow::Saved> {
-    runtime(&state)?.workflow_save(id(&workspace_id)?,saved)
+async fn workflow_save(
+    state: tauri::State<'_, NativeRuntime>,
+    workspace_id: String,
+    saved: crate::workflow::Saved,
+) -> Result<crate::workflow::Saved> {
+    runtime(&state)?.workflow_save(id(&workspace_id)?, saved)
 }
 #[tauri::command]
-async fn workflow_cancel(state:tauri::State<'_,NativeRuntime>,window:tauri::WebviewWindow,workspace_id:String)->Result<()> {
-    runtime(&state)?.workflows.cancel(window.label(),id(&workspace_id)?);Ok(())
+async fn workflow_cancel(
+    state: tauri::State<'_, NativeRuntime>,
+    window: tauri::WebviewWindow,
+    workspace_id: String,
+) -> Result<()> {
+    runtime(&state)?
+        .workflows
+        .cancel(window.label(), id(&workspace_id)?);
+    Ok(())
 }
 #[tauri::command]
 async fn runtime_autoroute(
@@ -378,6 +402,36 @@ enum AgentRecords {
     Summaries(Vec<agent::RunSummary>),
 }
 
+#[tauri::command]
+async fn agent_context_status(
+    state: tauri::State<'_, NativeRuntime>,
+    workspace_id: String,
+    chat_id: Option<String>,
+    run_id: Option<String>,
+    provider_id: Option<String>,
+) -> Result<crate::compaction::ContextStatus> {
+    let runtime = runtime(&state)?;
+    let workspace = id(&workspace_id)?;
+    let chat = chat_id.as_deref().map(id).transpose()?;
+    let run = run_id.as_deref().map(id).transpose()?;
+    let provider = provider_id.as_deref().map(id).transpose()?;
+    blocking(move || runtime.context_status(workspace, chat, run, provider)).await
+}
+#[tauri::command]
+async fn agent_compact(
+    state: tauri::State<'_, NativeRuntime>,
+    workspace_id: String,
+    chat_id: Option<String>,
+    run_id: Option<String>,
+    provider_id: Option<String>,
+) -> Result<crate::compaction::ContextStatus> {
+    let runtime = runtime(&state)?;
+    let workspace = id(&workspace_id)?;
+    let chat = chat_id.as_deref().map(id).transpose()?;
+    let run = run_id.as_deref().map(id).transpose()?;
+    let provider = provider_id.as_deref().map(id).transpose()?;
+    blocking(move || runtime.compact_conversation(workspace, chat, run, provider, false)).await
+}
 #[tauri::command]
 async fn agent_records(
     state: tauri::State<'_, NativeRuntime>,
