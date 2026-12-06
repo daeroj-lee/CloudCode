@@ -10,8 +10,14 @@ use serde_json::{json, Value};
 #[derive(Debug, Deserialize)]
 #[serde(tag = "route", rename_all = "snake_case", deny_unknown_fields)]
 enum Decision {
-    Single { provider_id: Uuid },
-    Unity {},
+    Single {
+        provider_id: Uuid,
+    },
+    Unity {
+        #[serde(default)]
+        #[allow(dead_code)]
+        provider_id: Option<String>,
+    },
 }
 
 pub fn candidates(config: &autoroute::Config, profiles: &[Provider]) -> Vec<Provider> {
@@ -51,7 +57,7 @@ pub fn resolve(
         None
     };
     match decision {
-        Some(Decision::Unity {}) => autoroute::unity_provider(if offline {
+        Some(Decision::Unity { .. }) => autoroute::unity_provider(if offline {
             autoroute::UNITY_OFFLINE_PROVIDER_ID
         } else {
             autoroute::UNITY_PROVIDER_ID
@@ -144,6 +150,19 @@ mod tests {
                 p.id
             );
         }
+        assert_eq!(
+            resolve(
+                Reply {
+                    content: json!({"route":"unity","provider_id":p.id.to_string()}).to_string(),
+                    ..Default::default()
+                },
+                &allowed,
+                &p,
+                false
+            )
+            .kind,
+            "autoroute"
+        );
         assert_eq!(
             resolve(
                 Reply {
