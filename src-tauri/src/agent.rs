@@ -4456,6 +4456,7 @@ mod tests {
             "printf ok"
         };
         let p = provider(server(vec![
+            call("cloudcode_probe", json!({"value":"ok"})),
             done("ready", "Plan to run command"),
             call("execute_command", json!({"command":ok_cmd})),
             done("ready", "Command finished"),
