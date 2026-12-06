@@ -421,6 +421,78 @@ pub async fn stream(
     stream_with_format(provider, key, messages, tools, cancel, emit, probe, None).await
 }
 
+pub async fn routing_decision(
+    provider: &Provider,
+    key: &str,
+    messages: &[Value],
+    cancel: Arc<AtomicBool>,
+) -> Result<Reply> {
+    let format = (provider.kind == "ollama").then(|| {
+        json!({
+            "type":"object", "properties":{
+                "route":{"type":"string","enum":["single","unity"]},
+                "provider_id":{"type":"string"}
+            },"required":["route"],"additionalProperties":false
+        })
+    });
+    stream_with_format(
+        provider,
+        key,
+        messages,
+        json!([]),
+        cancel,
+        Arc::new(|_| {}),
+        true,
+        format,
+    )
+    .await
+}
+
+pub async fn prepare_routing_model(
+    provider: &Provider,
+    key: &str,
+    cancel: Arc<AtomicBool>,
+) -> Result<()> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Generation cancelled.".into());
+    }
+    if provider.kind != "ollama" {
+        return Ok(());
+    }
+    provider.validate()?;
+    let mut request = client()?
+        .post(provider.endpoint("api/generate"))
+        .timeout(Duration::from_secs(60))
+        .json(&json!({"model":provider.model,"prompt":"","stream":false,"keep_alive":"2m","options":{"num_ctx":8192,"num_predict":128}}));
+    if !key.is_empty() {
+        request = request.bearer_auth(key);
+    }
+    let future = async {
+        let response = request
+            .send()
+            .await
+            .map_err(|_| "Routing model loading failed or timed out.")?;
+        if !response.status().is_success() {
+            return Err("Routing model could not be loaded.".to_owned());
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|_| "Routing model returned invalid loading confirmation.")?;
+        if body["done"] != true {
+            return Err("Routing model did not confirm loading completed.".into());
+        }
+        Ok(())
+    };
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            result=&mut future=>return result,
+            _=tokio::time::sleep(Duration::from_millis(50))=>if cancel.load(Ordering::SeqCst){return Err("Generation cancelled.".into());}
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_with_format(
     provider: &Provider,
@@ -913,6 +985,47 @@ mod tests {
         .await;
         assert!(result.err().unwrap().contains("cancelled"));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+    #[tokio::test]
+    async fn routing_warmup_waits_for_completion_and_can_cancel_after_headers() {
+        use std::io::{Read, Write};
+        for cancelled in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut buffer = [0; 4096];
+                let _ = socket.read(&mut buffer);
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n").unwrap();
+                socket.flush().unwrap();
+                std::thread::sleep(Duration::from_millis(250));
+                let _ = socket.write_all(b"{\"done\":true}");
+            });
+            let p = Provider {
+                id: Uuid::new_v4(),
+                name: "warmup fixture".into(),
+                kind: "ollama".into(),
+                base_url: format!("http://{address}"),
+                model: "fixture".into(),
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let signal = cancel.clone();
+            if cancelled {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(70)).await;
+                    signal.store(true, Ordering::SeqCst);
+                });
+            }
+            let start = std::time::Instant::now();
+            let result = prepare_routing_model(&p, "", cancel).await;
+            if cancelled {
+                assert!(result.unwrap_err().contains("cancelled"));
+                assert!(start.elapsed() < Duration::from_millis(240));
+            } else {
+                assert!(result.is_ok());
+                assert!(start.elapsed() >= Duration::from_millis(240));
+            }
+        }
     }
 }
 

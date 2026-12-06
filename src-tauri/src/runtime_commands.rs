@@ -1,4 +1,20 @@
 #[tauri::command]
+async fn workflow_get(state:tauri::State<'_,NativeRuntime>,workspace_id:String)->Result<crate::workflow::Saved> {
+    let r=runtime(&state)?;let workspace=id(&workspace_id)?;execution::local_root(&r.store,workspace)?;r.workflows.get(workspace)
+}
+#[tauri::command]
+async fn workflow_propose(state:tauri::State<'_,NativeRuntime>,window:tauri::WebviewWindow,workspace_id:String,messages:Vec<crate::workflow::Message>)->Result<crate::workflow::Proposed> {
+    runtime(&state)?.workflow_propose(window.label(),id(&workspace_id)?,messages).await
+}
+#[tauri::command]
+async fn workflow_save(state:tauri::State<'_,NativeRuntime>,workspace_id:String,saved:crate::workflow::Saved)->Result<crate::workflow::Saved> {
+    runtime(&state)?.workflow_save(id(&workspace_id)?,saved)
+}
+#[tauri::command]
+async fn workflow_cancel(state:tauri::State<'_,NativeRuntime>,window:tauri::WebviewWindow,workspace_id:String)->Result<()> {
+    runtime(&state)?.workflows.cancel(window.label(),id(&workspace_id)?);Ok(())
+}
+#[tauri::command]
 async fn runtime_autoroute(
     state: tauri::State<'_, NativeRuntime>,
     config: Option<crate::autoroute::Config>,
@@ -785,11 +801,29 @@ async fn forge_draft_impl(
     let config = r.router.config()?;
     let profiles = r.providers()?;
     config.validate(&profiles)?;
-    let workers = config.candidates_for(&profiles, Role::Worker, true);
+    let cancellation = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let selected = if config.first_responder_enabled {
+        Some(
+            r.first_responder_route(
+                &messages,
+                cancellation.clone(),
+                Arc::new(|_| {}),
+                provider.id == autoroute::UNITY_OFFLINE_PROVIDER_ID,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let single = selected.as_ref().is_some_and(|p| p.kind != "autoroute");
+    let workers = if single {
+        selected.into_iter().collect()
+    } else {
+        config.candidates_for(&profiles, Role::Worker, true)
+    };
     if workers.is_empty() {
         return Err("Add a connected local Worker in Unity settings.".into());
     }
-    let cancellation = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let attempt = tokio::time::timeout(std::time::Duration::from_secs(120), async {
         for worker in workers {
             if revision != r.forge_reviews.revision() {
@@ -812,7 +846,8 @@ async fn forge_draft_impl(
         }
         Err(_) => cancellation.store(true, Ordering::SeqCst),
     }
-    if provider.id == autoroute::UNITY_OFFLINE_PROVIDER_ID
+    if single
+        || provider.id == autoroute::UNITY_OFFLINE_PROVIDER_ID
         || r.local_only()?
         || config.local_only
         || config.max_escalations_per_task == 0

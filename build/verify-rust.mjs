@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const project = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const completed = [];
-for (const script of ['lint', 'typecheck', 'rust:fmt', 'rust:test', 'rust:test:remote-clone', 'rust:check', 'rust:smoke:ui', 'rust:smoke:forge', 'rust:smoke:source', 'rust:smoke:tasks', 'rust:smoke:mcp', 'rust:smoke:comfy', 'rust:smoke:companion', 'rust:smoke:images', 'rust:build:debug', 'rust:smoke:git-helper', 'rust:smoke:rebase', 'rust:smoke:native', 'rust:smoke:update']) {
+for (const script of ['lint', 'typecheck', 'rust:fmt', 'rust:test', 'rust:test:remote-clone', 'rust:check', 'rust:smoke:ui', 'rust:smoke:forge', 'rust:smoke:routing', 'rust:smoke:source', 'rust:smoke:tasks', 'rust:smoke:mcp', 'rust:smoke:comfy', 'rust:smoke:companion', 'rust:smoke:images', 'rust:build:debug', 'rust:smoke:git-helper', 'rust:smoke:rebase', 'rust:smoke:native', 'rust:smoke:update']) {
   console.log(`\n[Rust preview verification] ${script}`);
   const executable = process.platform === 'win32' ? process.env.ComSpec || 'cmd.exe' : 'pnpm';
   const args = process.platform === 'win32' ? ['/d', '/s', '/c', 'pnpm.cmd', script] : [script];

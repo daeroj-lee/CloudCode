@@ -1,0 +1,190 @@
+{
+  "sourceCommit": "4accf44969510915fbc50910be0e5a958b8a0e98",
+  "recordedAtUtc": "2026-12-06T09:39:00.375431+00:00",
+  "status": "approved-routers-passed-production-running",
+  "models": {
+    "Windows ARM64 Ollama (small 1.5b)": {
+      "measurements": [
+        {
+          "loadMs": 1587,
+          "decisionMs": 5168
+        },
+        {
+          "loadMs": 4,
+          "decisionMs": 3223
+        },
+        {
+          "loadMs": 6,
+          "decisionMs": 2773
+        },
+        {
+          "loadMs": 5,
+          "decisionMs": 4449
+        }
+      ],
+      "correctPolicyOutcomes": 4,
+      "cases": 4,
+      "qualified": true
+    },
+    "Windows ARM64 Ollama (8b)": {
+      "measurements": [
+        {
+          "loadMs": 7884,
+          "decisionMs": 15016
+        },
+        {
+          "loadMs": 11,
+          "decisionMs": 15004
+        },
+        {
+          "loadMs": 8,
+          "decisionMs": 14372
+        },
+        {
+          "loadMs": 4,
+          "decisionMs": 15001
+        }
+      ],
+      "correctPolicyOutcomes": 1,
+      "cases": 4,
+      "qualified": false
+    },
+    "Apple Silicon Mini Ollama (qwen2.5 7.6b)": {
+      "measurements": [
+        {
+          "loadMs": 4022,
+          "decisionMs": 3351
+        },
+        {
+          "loadMs": 109,
+          "decisionMs": 2849
+        },
+        {
+          "loadMs": 114,
+          "decisionMs": 2817
+        },
+        {
+          "loadMs": 110,
+          "decisionMs": 3180
+        }
+      ],
+      "correctPolicyOutcomes": 4,
+      "cases": 4,
+      "qualified": true
+    },
+    "Apple Silicon Mini Ollama (gemma4:26b-mlx)": {
+      "measurements": [
+        {
+          "loadMs": 7445,
+          "decisionMs": 10943
+        },
+        {
+          "loadMs": 36,
+          "decisionMs": 2076
+        },
+        {
+          "loadMs": 41,
+          "decisionMs": 917
+        },
+        {
+          "loadMs": 36,
+          "decisionMs": 2148
+        }
+      ],
+      "correctPolicyOutcomes": 4,
+      "cases": 4,
+      "qualified": true
+    }
+  },
+  "limits": {
+    "modelLoadingSeconds": 60,
+    "decisionSeconds": 15,
+    "contextTokens": 8192,
+    "keepAlive": "2m"
+  },
+  "sourceSha256": {
+    "build/run-rust.mjs": "64260df31986806020e73af3d1ce3064a1280bc7bf4d6f9542274c85eb37e755",
+    "src-tauri/src/agent.rs": "50d10edb28fd13457c9e240379432ce6d281a27762c1d739cf9ace915946ddd8",
+    "src-tauri/src/first_responder.rs": "db8e5839b8218691c8b6122eba207e7f2e62acc922d1562831f9f25a80674bfb",
+    "src-tauri/src/providers.rs": "a345f8b9f05a8974577f10b02141c3f6475faf3cd42efe784c1dbba5de034fcb"
+  },
+  "liveLogSha256": "39abdc26acd3ff1df15dd6d5566a7a65f90f4fb70b47c3491c08fa8df1de7981",
+  "productionGate": "Running for this source; no pass claimed yet.",
+  "regressionTests": {
+    "rustPassed": 186,
+    "coreStorePassed": 5,
+    "ignoredLiveOrPlatformTests": 38,
+    "focusedFirstResponderPassed": 8,
+    "lint": "passed",
+    "typecheck": "passed",
+    "format": "passed",
+    "note": "An unrelated credential-channel test failed in the initial full run, passed in isolation, and the final full run passed."
+  },
+  "limitations": [
+    "Four synthetic cases per model, not a general accuracy estimate.",
+    "Policy outcomes include safe backend fallback for invalid model IDs; not all model output was valid.",
+    "Apple Silicon measurements are on mini, not the proposed M4 Max laptop.",
+    "Windows llama3.1:8b remains unqualified for the 15-second decision budget."
+  ],
+  "installedApplicationChanged": false,
+  "ownerAcceptedPolicy": {
+    "firstResponders": [
+      "qwen2.5-coder:1.5b on Windows",
+      "qwen2.5:latest on mini"
+    ],
+    "workerOnly": [
+      "llama3.1:8b on Windows"
+    ],
+    "note": "Owner accepted qualified small routers and retaining 8B as a Worker; installed settings unchanged."
+  },
+  "approvedRouterResults": {
+    "Windows ARM64 Ollama (small 1.5b)": {
+      "measurements": [
+        {
+          "loadMs": 1916,
+          "decisionMs": 5107
+        },
+        {
+          "loadMs": 8,
+          "decisionMs": 3270
+        },
+        {
+          "loadMs": 8,
+          "decisionMs": 2788
+        },
+        {
+          "loadMs": 6,
+          "decisionMs": 4586
+        }
+      ],
+      "correctPolicyOutcomes": 4,
+      "cases": 4,
+      "qualified": true
+    },
+    "Apple Silicon Mini Ollama (qwen2.5 7.6b)": {
+      "measurements": [
+        {
+          "loadMs": 3830,
+          "decisionMs": 3520
+        },
+        {
+          "loadMs": 129,
+          "decisionMs": 2791
+        },
+        {
+          "loadMs": 113,
+          "decisionMs": 2936
+        },
+        {
+          "loadMs": 111,
+          "decisionMs": 3375
+        }
+      ],
+      "correctPolicyOutcomes": 4,
+      "cases": 4,
+      "qualified": true
+    }
+  },
+  "approvedQualificationCommand": "CLOUDCODE_ROUTING_QUALIFIED_ONLY=1 node build/run-rust.mjs test live_first_responder_routing_quality_and_cold_start_including_apple_silicon -- --ignored --nocapture",
+  "approvedLiveLogSha256": "5108a5a4b5c09f08f7992c0fcfbacbfb553188312d97a6e2fb40e5e3264a4a60"
+}

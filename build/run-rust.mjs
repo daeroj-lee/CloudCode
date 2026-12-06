@@ -12,6 +12,11 @@ if (existsSync(privateCargo)) {
   env[pathKey] = privateCargo + path.delimiter + env[pathKey];
 }
 const [action = 'check', ...extra] = process.argv.slice(2);
+// Some package-manager versions consume the script's test-harness separator.
+if (action === 'test' && !extra.includes('--')) {
+  const index = extra.findIndex(value => ['--ignored', '--nocapture', '--list', '--exact', '--include-ignored'].includes(value));
+  if (index >= 0) extra.splice(index, 0, '--');
+}
 const cargo = process.platform === 'win32' ? 'cargo.exe' : 'cargo';
 const args = action === 'test' ? ['test', '--manifest-path', 'src-tauri/Cargo.toml', '--workspace', ...extra]
   : action === 'check' ? ['check', '--manifest-path', 'src-tauri/Cargo.toml', '--workspace', ...extra]
