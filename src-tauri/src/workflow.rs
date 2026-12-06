@@ -216,6 +216,8 @@ pub struct Run {
     pub complete: bool,
     pub last_failure: String,
     pub repeated_failures: u8,
+    #[serde(default)]
+    pub paused: bool,
 }
 impl Run {
     pub fn new(definition: Definition, profiles: &[Provider], start: usize) -> Result<Self> {
@@ -236,6 +238,7 @@ impl Run {
             complete: false,
             last_failure: String::new(),
             repeated_failures: 0,
+            paused: false,
         })
     }
     pub fn provider(&self, profiles: &[Provider], offline: bool) -> Result<Provider> {
@@ -302,6 +305,9 @@ impl Run {
         }
     }
     pub fn advance(&mut self, outcome: &str, summary: &str, next_start: usize) -> Result<()> {
+        if self.paused {
+            return Err("Workflow paused after repeated review failures. Inspect the saved findings and give a new direction.".into());
+        }
         if summary.trim().is_empty() || summary.len() > 4000 {
             return Err("Provide a stage summary within 4 KiB.".into());
         }
@@ -319,6 +325,7 @@ impl Run {
                 self.last_failure = summary.into();
                 self.phase = Phase::Plan;
                 if self.cycle > self.definition.max_cycles || self.repeated_failures >= 2 {
+                    self.paused = true;
                     return Err("Workflow paused after repeated review failures. Inspect the saved findings and give a new direction.".into());
                 }
             }
@@ -401,6 +408,30 @@ mod tests {
         run.advance("ready", "new plan", 4).unwrap();
         run.advance("ready", "fixed", 5).unwrap();
         assert!(run.advance("fail", "same blocker", 6).is_err());
+        assert!(run.paused);
+        assert!(run.advance("ready", "bypass attempt", 7).is_err());
+        assert_eq!(run.phase, Phase::Plan);
+
+        let mut limited = Run::new(
+            Definition {
+                max_cycles: 1,
+                ..definition(&p)
+            },
+            std::slice::from_ref(&p),
+            0,
+        )
+        .unwrap();
+        limited.advance("ready", "plan", 1).unwrap();
+        limited.advance("ready", "work", 2).unwrap();
+        limited.advance("fail", "first failure", 3).unwrap();
+        limited.advance("ready", "replan", 4).unwrap();
+        limited.advance("ready", "rework", 5).unwrap();
+        assert!(limited
+            .advance("fail", "second different failure", 6)
+            .is_err());
+        assert!(limited.paused);
+        assert!(limited.advance("ready", "bypass attempt", 7).is_err());
+        assert_eq!(limited.phase, Phase::Plan);
         let changed = Provider {
             base_url: "http://127.0.0.1:1234/v1".into(),
             ..p.clone()

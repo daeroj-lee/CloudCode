@@ -1743,6 +1743,7 @@ impl Runtime {
                 flow.turns = 0;
                 flow.repeated_failures = 0;
                 flow.cycle = 0;
+                flow.paused = false;
             }
             let mut outstanding = Vec::new();
             for message in &old.messages {
@@ -2901,10 +2902,12 @@ impl Runtime {
                                     .collect();
                                 let needs_tests = record.objective.verify
                                     || record.objective.check
-                                    || record
-                                        .messages
-                                        .iter()
-                                        .any(|m| m["harness_evidence"] == "edit");
+                                    || record.messages.iter().any(|m| {
+                                        matches!(
+                                            m["harness_evidence"].as_str(),
+                                            Some("edit" | "command")
+                                        )
+                                    });
                                 let verified = (!needs_tests || !review_tests.is_empty())
                                     && review_tests
                                         .iter()
@@ -4434,6 +4437,115 @@ mod tests {
                 }
             }
         }
+        runtime.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workflow_review_requires_tests_after_work_execute_command() {
+        let (_temp, runtime, workspace) = fixture();
+        let call = |name: &str, args: Value| json!({"tool_calls":[{"index":0,"id":Uuid::new_v4().to_string(),"function":{"name":name,"arguments":args.to_string()}}]});
+        let done = |outcome: &str, summary: &str| {
+            call(
+                "workflow_complete_stage",
+                json!({"outcome":outcome,"summary":summary}),
+            )
+        };
+        let ok_cmd = if cfg!(windows) {
+            "Write-Output ok"
+        } else {
+            "printf ok"
+        };
+        let p = provider(server(vec![
+            done("ready", "Plan to run command"),
+            call("execute_command", json!({"command":ok_cmd})),
+            done("ready", "Command finished"),
+            done("pass", "Premature pass without run_tests"),
+            call("run_tests", json!({"command":ok_cmd})),
+            done("pass", "Verified with run_tests"),
+            done("ready", "Complete"),
+        ]));
+        runtime.save_provider(p.clone(), None).unwrap();
+        runtime
+            .configure_router(crate::autoroute::Config {
+                first_responder_enabled: true,
+                first_responder_id: Some(p.id),
+                provider_ids: vec![p.id],
+                ..Default::default()
+            })
+            .unwrap();
+        let b = crate::workflow::Binding {
+            provider_id: p.id,
+            model: p.model.clone(),
+        };
+        runtime
+            .workflow_save(
+                workspace,
+                crate::workflow::Saved {
+                    revision: 0,
+                    enabled: true,
+                    definition: Some(crate::workflow::Definition {
+                        instructions: "Use the chosen team.".into(),
+                        planner: b.clone(),
+                        worker: b.clone(),
+                        reviewer: b.clone(),
+                        finisher: b,
+                        max_cycles: 3,
+                    }),
+                },
+            )
+            .unwrap();
+        let route = runtime
+            .provider(crate::autoroute::UNITY_PROVIDER_ID)
+            .unwrap();
+        runtime.mark_verified(&route).unwrap();
+        let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+        let id = runtime
+            .start(
+                workspace,
+                Uuid::nil(),
+                route.id,
+                "Apply the change using a workspace command.".into(),
+                false,
+                None,
+                None,
+                Arc::new(move |e| {
+                    let _ = send.send(e);
+                }),
+            )
+            .unwrap();
+        let mut approvals = Vec::new();
+        tokio::time::timeout(Duration::from_secs(40), async {
+            while let Some(event) = recv.recv().await {
+                if event["kind"] == "error" {
+                    panic!("{event}");
+                }
+                if event["kind"] == "approval" {
+                    approvals.push(event["tool"].as_str().unwrap().to_owned());
+                    runtime
+                        .approve(
+                            id,
+                            Uuid::parse_str(event["approvalId"].as_str().unwrap()).unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                }
+                if event["kind"] == "state" && event["state"] == "completed" {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(approvals, vec!["execute_command", "run_tests"]);
+        let record: Record = serde_json::from_slice(&fs::read(runtime.path(id)).unwrap()).unwrap();
+        assert!(record.workflow.unwrap().complete);
+        assert!(record.messages.iter().any(|m| {
+            m["role"] == "tool"
+                && m["tool_name"] == "workflow_complete_stage"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("Review needs actual successful checks"))
+        }));
         runtime.shutdown();
     }
 
