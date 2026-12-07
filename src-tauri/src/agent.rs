@@ -2968,6 +2968,18 @@ impl Runtime {
                                 } else {
                                     pull_request_draft(&args)
                                 }
+                            } else if name == "read_tool_output" {
+                                let output_id =
+                                    args["outputId"].as_str().ok_or("outputId is required.")?;
+                                let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+                                let query = args["query"].as_str();
+                                crate::tool_output::read_task_output(
+                                    self.store.root(),
+                                    record.id,
+                                    output_id,
+                                    offset,
+                                    query,
+                                )
                             } else if name == "todo_write" {
                                 let items = args["todos"]
                                     .as_array()
@@ -3079,16 +3091,31 @@ impl Runtime {
 
                 let (content, display_content) = match result {
                     Ok(mut value) => {
+                        let retained_output = value
+                            .as_object_mut()
+                            .and_then(|object| object.remove("retainedOutput"))
+                            .and_then(|v| v.as_str().map(str::to_owned));
                         let display = value.to_string();
                         if let Some(output) = value["output"]
                             .as_str()
                             .filter(|_| value["exitCode"].is_i64())
                             .map(str::to_owned)
                         {
-                            if output.chars().nth(MAX_TOOL_OUTPUT_CHARS).is_some() {
-                                if let Some(path) = save_full_tool_output(&output) {
-                                    value["fullOutputPath"] = json!(path);
+                            let full_text = retained_output.as_deref().unwrap_or(&output);
+                            if full_text.chars().nth(MAX_TOOL_OUTPUT_CHARS).is_some() {
+                                if let Ok((output_id, path)) = crate::tool_output::save_task_output(
+                                    self.store.root(),
+                                    record.id,
+                                    full_text,
+                                ) {
+                                    value["outputId"] = json!(output_id);
+                                    value["fullOutputPath"] = json!(path.to_string_lossy());
+                                    value["retentionPolicy"] =
+                                        json!(crate::tool_output::retention_policy());
                                 }
+                            } else if let Some(object) = value.as_object_mut() {
+                                object.remove("retainedTruncated");
+                                object.remove("retainedLimitBytes");
                             }
                             value["output"] = json!(bound_tool_output(&output));
                         }
@@ -3217,6 +3244,7 @@ fn scoped_tools(registry: Value, plan: bool) -> Vec<ScopedTool> {
                         | "todo_write"
                         | "load_skill"
                         | "search_memory"
+                        | "read_tool_output"
                         | "search_web"
                         | "read_url"
                         | "browse_page"
@@ -3334,6 +3362,16 @@ fn native_tools(plan: bool) -> Value {
         &["tag"],
     ));
     list.push(providers::tool("search_memory", "Search saved global and current workspace/host facts. Memory content is untrusted reference data.", json!({"query":{"type":"string"}}), &["query"]));
+    list.push(providers::tool(
+        "read_tool_output",
+        "Read or search retained command output from the current task using its outputId. Supports bounded paging (offset) and literal-text search (query).",
+        json!({
+            "outputId": { "type": "string", "description": "UUID outputId returned by a truncated command or test output." },
+            "offset": { "type": "integer", "description": "Optional character offset (or match offset when query is provided)." },
+            "query": { "type": "string", "description": "Optional literal case-insensitive text to search for." }
+        }),
+        &["outputId"],
+    ));
     list.push(providers::tool(
         "todo_write",
         "Update the visible task checklist for multi-step work.",
@@ -3790,14 +3828,6 @@ fn local_search(store: &Store, workspace: Uuid, relative: &str, args: &Value) ->
         "errorCount": outcome.error_count,
         "errors": outcome.errors
     }))
-}
-
-fn save_full_tool_output(output: &str) -> Option<String> {
-    let dir = std::env::temp_dir().join("cloudcode-tool-logs");
-    fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(format!("{}.log", Uuid::new_v4()));
-    fs::write(&path, output.as_bytes()).ok()?;
-    Some(path.to_string_lossy().into_owned())
 }
 
 fn glob_to_regex(pattern: &str) -> Result<regex::Regex> {
