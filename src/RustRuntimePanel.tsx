@@ -32,6 +32,7 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
 const readApprovalKey = 'cloudcode-auto-approve-workspace-reads';
 const workspaceApprovalKey = 'cloudcode-auto-approve-all-workspace-actions';
 const autoCompactionKey = 'cloudcode-auto-compaction';
+const checkpointEnrichmentKey = 'cloudcode-checkpoint-enrichment';
 const appPreferences = (globalThis as typeof globalThis & {
   cloudCodeStorage?: { getItem: (key: string) => string | null; setItem: (key: string, value: string) => Promise<void> };
 });
@@ -186,6 +187,10 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
     const value = appPreferences.cloudCodeStorage?.getItem(autoCompactionKey);
     return value == null || value !== 'false';
   });
+  const [checkpointEnrichment, setCheckpointEnrichment] = useState(() => {
+    const value = appPreferences.cloudCodeStorage?.getItem(checkpointEnrichmentKey);
+    return value === 'true';
+  });
   const targetContextRunId = runId || resumeId || runs[runs.length - 1]?.id || undefined;
   useEffect(() => {
     let alive = true;
@@ -205,6 +210,19 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
       else await invoke('ide_setting_write', { key: autoCompactionKey, value: String(enabled) });
       setAutoCompact(enabled);
       setContextStatus(current => current ? { ...current, autoCompact: enabled } : current);
+    } catch (error) {
+      setNotice(message(error));
+    } finally {
+      setSavingApprovalPreference(false);
+    }
+  };
+  const toggleCheckpointEnrichment = async (enabled: boolean) => {
+    setSavingApprovalPreference(true);
+    try {
+      const storage = appPreferences.cloudCodeStorage;
+      if (storage) await storage.setItem(checkpointEnrichmentKey, String(enabled));
+      else await invoke('ide_setting_write', { key: checkpointEnrichmentKey, value: String(enabled) });
+      setCheckpointEnrichment(enabled);
     } catch (error) {
       setNotice(message(error));
     } finally {
@@ -907,6 +925,15 @@ export default function RustRuntimePanel({ workspaceId, workspaceName, theme, ch
               onChange={event => void toggleAutoCompaction(event.target.checked)}
             />
             Automatic compaction
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={checkpointEnrichment}
+              disabled={savingApprovalPreference}
+              onChange={event => void toggleCheckpointEnrichment(event.target.checked)}
+            />
+            Checkpoint enrichment
           </label>
         </div>
         {checkpointOpen && contextStatus?.checkpoint && (

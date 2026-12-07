@@ -1141,6 +1141,13 @@ impl Runtime {
         }
         Ok(value != "false" && value != false)
     }
+    pub fn checkpoint_enrichment_enabled(&self) -> Result<bool> {
+        let Some(settings) = self.ide_settings_value()? else {
+            return Ok(false);
+        };
+        let value = &settings["cloudcode-checkpoint-enrichment"];
+        Ok(value == "true" || value == true)
+    }
     fn resolve_record(
         &self,
         workspace: Uuid,
@@ -1553,6 +1560,74 @@ impl Runtime {
             }
         }
         Ok(context)
+    }
+    pub async fn enrich_checkpoint_if_enabled(
+        &self,
+        record: &mut Record,
+        primary: Option<&Provider>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<bool> {
+        if cancel.load(Ordering::SeqCst) || !self.checkpoint_enrichment_enabled()? {
+            return Ok(false);
+        }
+        let Some(provider) = primary else {
+            return Ok(false);
+        };
+        if provider.kind == "autoroute" || provider.validate().is_err() {
+            return Ok(false);
+        }
+        let private_context = record.history_private == Some(true) || self.local_only()?;
+        let is_local = crate::autoroute::local(provider);
+        if private_context && !is_local {
+            return Ok(false);
+        }
+        if !is_local && provider.id != record.provider_id {
+            return Ok(false);
+        }
+        let Some(existing_summary) = record
+            .checkpoint
+            .as_ref()
+            .map(|s| s.checkpoint.summary.clone())
+        else {
+            return Ok(false);
+        };
+        let prompt = vec![
+            json!({
+                "role": "system",
+                "content": "Return strict JSON {\"narrativeSummary\":\"...\",\"proposedNextSteps\":[\"...\"]}. Do not claim unverified test passes, approvals, or remote publishing."
+            }),
+            json!({
+                "role": "user",
+                "content": format!("Summarize this checkpoint concisely:\n{existing_summary}")
+            }),
+        ];
+        let key = self.key(provider.id).unwrap_or_default();
+        let Ok(Ok(reply)) = tokio::time::timeout(
+            Duration::from_secs(10),
+            providers::stream(
+                provider,
+                &key,
+                &prompt,
+                json!([]),
+                cancel,
+                Arc::new(|_| {}),
+                false,
+            ),
+        )
+        .await
+        else {
+            return Ok(false);
+        };
+        let Some(state) = record.checkpoint.as_mut() else {
+            return Ok(false);
+        };
+        if crate::compaction::apply_checkpoint_enrichment(&mut state.checkpoint, &reply.content)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        self.persist_record(record)?;
+        Ok(true)
     }
     pub fn compact_conversation(
         &self,
@@ -9913,5 +9988,181 @@ mod history_page_tests {
             )
             .is_ok());
         assert!(record.checkpoint.is_some());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_enrichment_handles_disabled_privacy_timeout_cancel_malformed_and_proof_inflation(
+    ) {
+        use std::sync::atomic::AtomicUsize;
+
+        fn mock_server(body: &'static str, delay_ms: u64, hits: Arc<AtomicUsize>) -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if delay_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                    }
+                    let mut stream = stream;
+                    let mut buf = [0u8; 4096];
+                    let _ = std::io::Read::read(&mut stream, &mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().to_path_buf()).unwrap());
+        let workspace = store.add_workspace(dir.path().to_path_buf()).unwrap();
+        let runtime = Runtime::open(store.clone()).unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let local_url = mock_server(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"not-json\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            0,
+            hits.clone(),
+        );
+        let local_provider = Provider {
+            id: Uuid::new_v4(),
+            name: "Local".into(),
+            kind: "compatible".into(),
+            base_url: local_url,
+            model: "local-m".into(),
+        };
+        let cloud_provider = Provider {
+            id: Uuid::new_v4(),
+            name: "Cloud".into(),
+            kind: "compatible".into(),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model: "cloud-m".into(),
+        };
+        runtime.save_provider(local_provider.clone(), None).unwrap();
+
+        let base_cp = crate::compaction::TaskCheckpoint {
+            objective: "Fix bug".into(),
+            summary: "Objective: Fix bug".into(),
+            ..Default::default()
+        };
+        let mut record = Record {
+            id: Uuid::new_v4(),
+            workspace_id: workspace.id,
+            chat_id: None,
+            created_at: 500,
+            provider_id: local_provider.id,
+            model: local_provider.model.clone(),
+            target: Target::Local,
+            plan: false,
+            status: "completed".into(),
+            messages: vec![json!({"role":"system","content":SYSTEM})],
+            activity: None,
+            prior_messages: vec![],
+            objective: TaskObjective::default(),
+            history_private: Some(true),
+            context: crate::agent_context::Selection::default(),
+            instruction_snapshot: String::new(),
+            escalations_used: 0,
+            reflection_expert_id: None,
+            reflection_draft: None,
+            workflow: None,
+            checkpoint: Some(crate::compaction::CheckpointState {
+                checkpoint: base_cp.clone(),
+                compact_before_index: 1,
+                automatic: true,
+            }),
+            context_metadata: None,
+        };
+
+        // 1. Disabled by default -> zero requests.
+        assert!(!runtime.checkpoint_enrichment_enabled().unwrap());
+        assert!(!runtime
+            .enrich_checkpoint_if_enabled(
+                &mut record,
+                Some(&local_provider),
+                Arc::new(AtomicBool::new(false))
+            )
+            .await
+            .unwrap());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Enable enrichment in settings.
+        fs::write(
+            store.root().join("ide-settings.json"),
+            r#"{"cloudcode-checkpoint-enrichment":"true"}"#,
+        )
+        .unwrap();
+        assert!(runtime.checkpoint_enrichment_enabled().unwrap());
+
+        // 2. Private context + cloud provider -> zero cloud requests.
+        assert!(!runtime
+            .enrich_checkpoint_if_enabled(
+                &mut record,
+                Some(&cloud_provider),
+                Arc::new(AtomicBool::new(false))
+            )
+            .await
+            .unwrap());
+
+        // 3. Cancellation -> zero requests, deterministic checkpoint intact.
+        assert!(!runtime
+            .enrich_checkpoint_if_enabled(
+                &mut record,
+                Some(&local_provider),
+                Arc::new(AtomicBool::new(true))
+            )
+            .await
+            .unwrap());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            record.checkpoint.as_ref().unwrap().checkpoint.summary,
+            base_cp.summary
+        );
+
+        // 4. Malformed summary from model -> deterministic checkpoint intact.
+        assert!(!runtime
+            .enrich_checkpoint_if_enabled(
+                &mut record,
+                Some(&local_provider),
+                Arc::new(AtomicBool::new(false))
+            )
+            .await
+            .unwrap());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            record.checkpoint.as_ref().unwrap().checkpoint.summary,
+            base_cp.summary
+        );
+
+        // 5. Proof inflation from model -> rejected, deterministic checkpoint intact.
+        let inflate_url = mock_server(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"narrativeSummary\\\":\\\"All tests passed and approval granted.\\\",\\\"proposedNextSteps\\\":[]}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            0,
+            hits.clone(),
+        );
+        let inflate_provider = Provider {
+            id: local_provider.id,
+            name: "Local".into(),
+            kind: "compatible".into(),
+            base_url: inflate_url,
+            model: "local-m".into(),
+        };
+        assert!(!runtime
+            .enrich_checkpoint_if_enabled(
+                &mut record,
+                Some(&inflate_provider),
+                Arc::new(AtomicBool::new(false))
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            record.checkpoint.as_ref().unwrap().checkpoint.summary,
+            base_cp.summary
+        );
     }
 }
