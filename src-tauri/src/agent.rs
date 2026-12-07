@@ -2124,6 +2124,7 @@ impl Runtime {
         mut force_expert: bool,
     ) -> Result<()> {
         let auto = provider.kind == "autoroute";
+        let offline_route = provider.model == "auto/offline";
         let saved = record
             .messages
             .iter()
@@ -2199,7 +2200,7 @@ impl Runtime {
         let mut completion_reminder = String::new();
         let mut requested_help = false;
         let mut parse_failures = 0;
-        let unity_active = provider.kind == "autoroute" && record.workflow.is_none();
+        let mut unity_active = provider.kind == "autoroute" && record.workflow.is_none();
         let mut unity = UnityRouter::new(UnityRouterConfig::default(), record.escalations_used);
         let mut failure_reason = "The Worker could not continue";
 
@@ -2260,12 +2261,35 @@ impl Runtime {
                     workflow_authorized = Some(generation);
                 }
             }
-            let steering: Vec<_> = {
+            let (steering, reroute): (Vec<_>, _) = {
                 let mut queue = run.steering.lock().map_err(|e| e.to_string())?;
                 run.generation.store(false, Ordering::SeqCst);
-                run.reroute.store(false, Ordering::SeqCst);
-                queue.drain(..).collect()
+                let reroute = run.reroute.swap(false, Ordering::SeqCst);
+                (queue.drain(..).collect(), reroute)
             };
+            if reroute && routed && record.workflow.is_none() {
+                if let Some(binding) = record
+                    .messages
+                    .iter_mut()
+                    .find(|message| message.get("first_responder_route").is_some())
+                {
+                    provider = crate::autoroute::unity_provider(
+                        if offline_route
+                            || provider.model == "auto/offline"
+                            || record.history_private == Some(true)
+                        {
+                            crate::autoroute::UNITY_OFFLINE_PROVIDER_ID
+                        } else {
+                            crate::autoroute::UNITY_PROVIDER_ID
+                        },
+                    )
+                    .expect("built-in Unity route");
+                    key = self.key(provider.id)?;
+                    *binding = json!({"role":"system","content":format!("Routing selected {}. Permissions and execution target are unchanged.", provider.name),"first_responder_route":provider});
+                    unity_active = true;
+                    self.persist_record(record)?;
+                }
+            }
             if !steering.is_empty() {
                 stalled_tool_turns = 0;
                 incomplete_turns = 0;
@@ -2637,9 +2661,10 @@ impl Runtime {
                     if !run.steering.lock().map_err(|e| e.to_string())?.is_empty() {
                         continue;
                     }
-                    if run.reroute.swap(false, Ordering::SeqCst) && !run.cancel.load(Ordering::SeqCst) {
-                        run.generation.store(false, Ordering::SeqCst);
-                        emit(json!({"kind":"route","text":"Worker selection changed; applying it to the next request."}));
+                    if run.reroute.load(Ordering::SeqCst) && !run.cancel.load(Ordering::SeqCst) {
+                        emit(
+                            json!({"kind":"route","text":"Worker selection changed; applying it to the next request."}),
+                        );
                         continue;
                     }
                     if expert_turn && !run.cancel.load(Ordering::SeqCst) {
@@ -4343,6 +4368,196 @@ mod tests {
                 .count(),
             1
         );
+        runtime.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_change_replaces_saved_single_route_after_approval() {
+        let (temp, runtime, workspace) = fixture();
+        let old_calls = Arc::new(Mutex::new(Vec::new()));
+        let old = provider(observed_server(
+            vec![
+                json!({"tool_calls":[{"index":0,"id":"probe","function":{"name":"cloudcode_probe","arguments":"{\"value\":\"ok\"}"}}]}),
+                json!({"tool_calls":[{"index":0,"id":"write","function":{"name":"write_file","arguments":"{\"path\":\"changed.txt\",\"content\":\"saved\",\"expected\":\"missing\"}"}}]}),
+            ],
+            Some(old_calls.clone()),
+        ));
+        let fast = provider(server(vec![
+            json!({"content":json!({"route":"single","provider_id":old.id}).to_string()}),
+        ]));
+        let new_calls = Arc::new(Mutex::new(Vec::new()));
+        let new = provider(observed_server(
+            vec![
+                json!({"tool_calls":[{"index":0,"id":"probe","function":{"name":"cloudcode_probe","arguments":"{\"value\":\"ok\"}"}}]}),
+                json!({"content":"Created changed.txt."}),
+            ],
+            Some(new_calls.clone()),
+        ));
+        for provider in [&fast, &old, &new] {
+            runtime.save_provider(provider.clone(), None).unwrap();
+        }
+        let mut config = crate::autoroute::Config {
+            first_responder_enabled: true,
+            first_responder_id: Some(fast.id),
+            provider_ids: vec![old.id],
+            ..Default::default()
+        };
+        runtime.configure_router(config.clone()).unwrap();
+        let route = runtime
+            .provider(crate::autoroute::UNITY_PROVIDER_ID)
+            .unwrap();
+        runtime.mark_verified(&route).unwrap();
+        let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+        let id = runtime
+            .start(
+                workspace,
+                Uuid::nil(),
+                route.id,
+                "Create changed.txt.".into(),
+                false,
+                None,
+                None,
+                Arc::new(move |event| {
+                    let _ = send.send(event);
+                }),
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(event) = recv.recv().await {
+                if event["kind"] == "error" {
+                    panic!("{event}");
+                }
+                if event["kind"] == "approval" {
+                    config.provider_ids = vec![new.id];
+                    runtime.configure_router(config.clone()).unwrap();
+                    runtime
+                        .approve(
+                            id,
+                            Uuid::parse_str(event["approvalId"].as_str().unwrap()).unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                }
+                if event["kind"] == "state" && event["state"] == "completed" {
+                    return;
+                }
+            }
+            panic!("Task ended without completing");
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path().join("project/changed.txt")).unwrap(),
+            "saved"
+        );
+        assert_eq!(old_calls.lock().unwrap().len(), 2);
+        let calls = new_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| { message["role"] == "tool" && message["tool_call_id"] == "write" }));
+        let record: Record = serde_json::from_slice(&fs::read(runtime.path(id)).unwrap()).unwrap();
+        let binding = record
+            .messages
+            .iter()
+            .find_map(|m| m.get("first_responder_route"))
+            .unwrap();
+        let saved: Provider = serde_json::from_value(binding.clone()).unwrap();
+        assert_eq!(saved.id, route.id);
+        assert_eq!(
+            crate::first_responder::validate_saved(
+                &saved,
+                &config,
+                &runtime.providers().unwrap(),
+                false
+            )
+            .unwrap()
+            .id,
+            route.id
+        );
+        runtime.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_change_replaces_interrupted_single_route() {
+        let (_temp, runtime, workspace) = fixture();
+        let old_calls = Arc::new(Mutex::new(Vec::new()));
+        let mut old = provider(observed_server(vec![], Some(old_calls.clone())));
+        old.name = "Old worker".into();
+        let fast = provider(server(vec![
+            json!({"content":json!({"route":"single","provider_id":old.id}).to_string()}),
+        ]));
+        let new_calls = Arc::new(Mutex::new(Vec::new()));
+        let new = provider(observed_server(
+            vec![
+                json!({"tool_calls":[{"index":0,"id":"probe","function":{"name":"cloudcode_probe","arguments":"{\"value\":\"ok\"}"}}]}),
+                json!({"content":"Finished."}),
+            ],
+            Some(new_calls.clone()),
+        ));
+        for provider in [&fast, &old, &new] {
+            runtime.save_provider(provider.clone(), None).unwrap();
+        }
+        let mut config = crate::autoroute::Config {
+            first_responder_enabled: true,
+            first_responder_id: Some(fast.id),
+            provider_ids: vec![old.id],
+            ..Default::default()
+        };
+        runtime.configure_router(config.clone()).unwrap();
+        config.provider_ids = vec![new.id];
+        let route = runtime
+            .provider(crate::autoroute::UNITY_PROVIDER_ID)
+            .unwrap();
+        runtime.mark_verified(&route).unwrap();
+        let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+        let changed = Arc::new(AtomicBool::new(false));
+        let on_event = runtime.clone();
+        let id = runtime
+            .start(
+                workspace,
+                Uuid::nil(),
+                route.id,
+                "Answer briefly.".into(),
+                false,
+                None,
+                None,
+                Arc::new(move |event| {
+                    if event["text"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("Checking Old worker"))
+                        && !changed.swap(true, Ordering::SeqCst)
+                    {
+                        on_event.configure_router(config.clone()).unwrap();
+                    }
+                    let _ = send.send(event);
+                }),
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(event) = recv.recv().await {
+                if event["kind"] == "error" {
+                    panic!("{event}");
+                }
+                if event["kind"] == "state" && event["state"] == "completed" {
+                    return;
+                }
+            }
+            panic!("Task ended without completing");
+        })
+        .await
+        .unwrap();
+        assert!(old_calls.lock().unwrap().is_empty());
+        assert_eq!(new_calls.lock().unwrap().len(), 2);
+        let record: Record = serde_json::from_slice(&fs::read(runtime.path(id)).unwrap()).unwrap();
+        let binding = record
+            .messages
+            .iter()
+            .find_map(|m| m.get("first_responder_route"))
+            .unwrap();
+        assert_eq!(binding["id"], route.id.to_string());
         runtime.shutdown();
     }
 
