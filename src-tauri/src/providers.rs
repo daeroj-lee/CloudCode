@@ -168,10 +168,54 @@ pub struct ToolCall {
     pub name: String,
     pub arguments: Value,
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Usage {
+    pub input_tokens: usize,
+    pub output_tokens: usize,
+    pub total_tokens: usize,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelBudget {
+    pub context_window: usize,
+    pub output_reserve: usize,
+    pub effective_input_budget: usize,
+}
+pub fn effective_budget(provider: Option<&Provider>) -> ModelBudget {
+    let Some(provider) = provider else {
+        return ModelBudget {
+            context_window: 19_096,
+            output_reserve: 4_096,
+            effective_input_budget: 15_000,
+        };
+    };
+    let output_reserve = 4_096usize;
+    let context_window = match provider.kind.as_str() {
+        "ollama" => 8_192,
+        "claude" | "claude-api" => 200_000,
+        "grok" | "grok-api" => 131_072,
+        "compatible" => {
+            let lower = provider.base_url.to_ascii_lowercase();
+            if lower.contains("127.0.0.1") || lower.contains("localhost") {
+                16_384
+            } else {
+                32_768
+            }
+        }
+        _ => 19_096,
+    };
+    ModelBudget {
+        context_window,
+        output_reserve,
+        effective_input_budget: context_window.saturating_sub(output_reserve).max(1_024),
+    }
+}
 #[derive(Default)]
 pub struct Reply {
     pub content: String,
     pub calls: Vec<ToolCall>,
+    pub usage: Option<Usage>,
 }
 #[derive(Default)]
 pub struct Parser {
@@ -224,6 +268,37 @@ impl Parser {
         }
         if value.get("error").is_some() {
             return Err("Provider reported a generation error.".into());
+        }
+        if ollama {
+            if value.get("prompt_eval_count").is_some() || value.get("eval_count").is_some() {
+                let input_tokens = value["prompt_eval_count"].as_u64().unwrap_or(0) as usize;
+                let output_tokens = value["eval_count"].as_u64().unwrap_or(0) as usize;
+                self.reply.usage = Some(Usage {
+                    input_tokens,
+                    output_tokens,
+                    total_tokens: input_tokens.saturating_add(output_tokens),
+                });
+            }
+        } else if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
+            let input_tokens = usage["prompt_tokens"]
+                .as_u64()
+                .or_else(|| usage["input_tokens"].as_u64())
+                .unwrap_or(0) as usize;
+            let output_tokens = usage["completion_tokens"]
+                .as_u64()
+                .or_else(|| usage["output_tokens"].as_u64())
+                .unwrap_or(0) as usize;
+            let total_tokens = usage["total_tokens"]
+                .as_u64()
+                .map(|v| v as usize)
+                .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+            if input_tokens > 0 || output_tokens > 0 || total_tokens > 0 {
+                self.reply.usage = Some(Usage {
+                    input_tokens,
+                    output_tokens,
+                    total_tokens,
+                });
+            }
         }
         let delta = if ollama {
             &value["message"]
@@ -1051,5 +1126,100 @@ pub async fn generate(
         .map_err(|e| e.to_string())?
     } else {
         stream(provider, key, messages, tools, cancel, emit, probe).await
+    }
+}
+
+#[cfg(test)]
+mod usage_and_budget_tests {
+    use super::*;
+
+    #[test]
+    fn parser_captures_ollama_openai_and_anthropic_usage_or_none_when_missing() {
+        let emit: Events = Arc::new(|_| {});
+
+        let mut ollama_parser = Parser::default();
+        ollama_parser
+            .value(
+                json!({"message":{"content":"ok"},"done":true,"prompt_eval_count":123,"eval_count":45}),
+                true,
+                &emit,
+            )
+            .unwrap();
+        assert_eq!(
+            ollama_parser.reply.usage,
+            Some(Usage {
+                input_tokens: 123,
+                output_tokens: 45,
+                total_tokens: 168
+            })
+        );
+
+        let mut openai_parser = Parser::default();
+        openai_parser
+            .value(
+                json!({"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"completion_tokens":50,"total_tokens":250}}),
+                false,
+                &emit,
+            )
+            .unwrap();
+        assert_eq!(
+            openai_parser.reply.usage,
+            Some(Usage {
+                input_tokens: 200,
+                output_tokens: 50,
+                total_tokens: 250
+            })
+        );
+
+        let mut anthropic_parser = Parser::default();
+        anthropic_parser
+            .value(
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"input_tokens":310,"output_tokens":90}}),
+                false,
+                &emit,
+            )
+            .unwrap();
+        assert_eq!(
+            anthropic_parser.reply.usage,
+            Some(Usage {
+                input_tokens: 310,
+                output_tokens: 90,
+                total_tokens: 400
+            })
+        );
+
+        let mut missing_parser = Parser::default();
+        missing_parser
+            .value(
+                json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}),
+                false,
+                &emit,
+            )
+            .unwrap();
+        assert_eq!(missing_parser.reply.usage, None);
+    }
+
+    #[test]
+    fn effective_budget_distinguishes_ollama_local_and_cloud_models() {
+        let ollama = Provider {
+            id: Uuid::new_v4(),
+            name: "Ollama".into(),
+            kind: "ollama".into(),
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "qwen2.5-coder:14b".into(),
+        };
+        let claude = Provider {
+            id: Uuid::new_v4(),
+            name: "Claude".into(),
+            kind: "claude-api".into(),
+            base_url: "https://api.anthropic.com/v1".into(),
+            model: "claude-sonnet-4".into(),
+        };
+        let b_ollama = effective_budget(Some(&ollama));
+        let b_claude = effective_budget(Some(&claude));
+        assert_eq!(b_ollama.context_window, 8_192);
+        assert_eq!(b_ollama.output_reserve, 4_096);
+        assert_eq!(b_ollama.effective_input_budget, 4_096);
+        assert!(b_claude.effective_input_budget > b_ollama.effective_input_budget);
     }
 }

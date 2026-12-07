@@ -377,6 +377,8 @@ pub struct Record {
     pub workflow: Option<crate::workflow::Run>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<crate::compaction::CheckpointState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_metadata: Option<crate::compaction::PersistedContextMetadata>,
 }
 
 impl Record {
@@ -1180,10 +1182,45 @@ impl Runtime {
     pub fn context_status_for(
         &self,
         record: &Record,
-        _primary: Option<&Provider>,
+        primary: Option<&Provider>,
     ) -> Result<crate::compaction::ContextStatus> {
-        let used_tokens = self.active_context_tokens(record);
-        let budget_tokens = crate::compaction::DEFAULT_BUDGET_TOKENS;
+        let budget = providers::effective_budget(primary);
+        let active_model = primary
+            .map(|p| p.model.clone())
+            .filter(|m| !m.is_empty())
+            .or_else(|| (!record.model.is_empty()).then(|| record.model.clone()));
+        let default_tools = crate::compaction::estimate_tool_tokens(&native_tools(record.plan));
+        let tool_tokens = record
+            .context_metadata
+            .as_ref()
+            .map(|m| m.tool_tokens)
+            .filter(|t| *t > 0)
+            .unwrap_or(default_tools);
+        let reported = record.context_metadata.as_ref().filter(|meta| {
+            meta.measured_message_count == record.messages.len()
+                && meta.reported_input_tokens.is_some()
+                && active_model
+                    .as_deref()
+                    .is_none_or(|model| model == meta.model)
+        });
+        let (used_tokens, estimated, reported_input_tokens, reported_output_tokens) =
+            if let Some(meta) = reported {
+                (
+                    meta.reported_input_tokens.unwrap_or(0),
+                    false,
+                    meta.reported_input_tokens,
+                    meta.reported_output_tokens,
+                )
+            } else {
+                (
+                    self.active_context_tokens(record)
+                        .saturating_add(tool_tokens),
+                    true,
+                    None,
+                    None,
+                )
+            };
+        let budget_tokens = budget.effective_input_budget;
         let percent = used_tokens
             .saturating_mul(100)
             .checked_div(budget_tokens.max(1))
@@ -1205,11 +1242,16 @@ impl Runtime {
             budget_tokens,
             percent,
             threshold_percent: crate::compaction::AUTO_COMPACT_THRESHOLD_PERCENT,
-            estimated: true,
+            estimated,
             auto_compact: self.auto_compaction_enabled()?,
             compacted: record.checkpoint.is_some(),
             compact_before_index,
             retained_turns,
+            output_reserve: budget.output_reserve,
+            tool_tokens,
+            reported_input_tokens,
+            reported_output_tokens,
+            model: active_model,
             checkpoint: record.checkpoint.as_ref().map(|s| s.checkpoint.clone()),
         })
     }
@@ -1220,10 +1262,13 @@ impl Runtime {
         run_id: Option<Uuid>,
         provider_id: Option<Uuid>,
     ) -> Result<crate::compaction::ContextStatus> {
+        let providers = self.providers()?;
+        let primary_from_arg = provider_id.and_then(|id| providers.iter().find(|p| p.id == id));
         let Some(record) = self.resolve_record(workspace, chat_id, run_id)? else {
+            let budget = providers::effective_budget(primary_from_arg);
             return Ok(crate::compaction::ContextStatus {
                 used_tokens: 0,
-                budget_tokens: crate::compaction::DEFAULT_BUDGET_TOKENS,
+                budget_tokens: budget.effective_input_budget,
                 percent: 0,
                 threshold_percent: crate::compaction::AUTO_COMPACT_THRESHOLD_PERCENT,
                 estimated: true,
@@ -1231,10 +1276,14 @@ impl Runtime {
                 compacted: false,
                 compact_before_index: 0,
                 retained_turns: 0,
+                output_reserve: budget.output_reserve,
+                tool_tokens: 0,
+                reported_input_tokens: None,
+                reported_output_tokens: None,
+                model: primary_from_arg.map(|p| p.model.clone()),
                 checkpoint: None,
             });
         };
-        let providers = self.providers()?;
         let primary = provider_id
             .or(Some(record.provider_id))
             .and_then(|id| providers.iter().find(|p| p.id == id));
@@ -1415,14 +1464,18 @@ impl Runtime {
         flow_prompt: Option<&str>,
         completion_prompt: Option<&str>,
         expert_turn: bool,
+        tool_tokens: usize,
         auto_compact: bool,
         emit: Option<&Events>,
     ) -> Result<Vec<Value>> {
+        let budget = providers::effective_budget(primary);
         let mut compacted_now = false;
         if auto_compact
-            && self.active_context_tokens(record).saturating_mul(100)
-                >= crate::compaction::DEFAULT_BUDGET_TOKENS
-                    * crate::compaction::AUTO_COMPACT_THRESHOLD_PERCENT
+            && self
+                .active_context_tokens(record)
+                .saturating_add(tool_tokens)
+                .saturating_mul(100)
+                >= budget.effective_input_budget * crate::compaction::AUTO_COMPACT_THRESHOLD_PERCENT
             && self.compact_record_with_turns(
                 record,
                 true,
@@ -2215,6 +2268,7 @@ impl Runtime {
                 reflection_draft: None,
                 workflow: None,
                 checkpoint: None,
+                context_metadata: None,
             }
         };
         if resume.is_none() {
@@ -2943,15 +2997,18 @@ impl Runtime {
             let available_tools =
                 Value::Array(tools.iter().map(|tool| tool.definition.clone()).collect());
             let expert_turn = !expert.is_empty();
+            let dispatch_provider = expert.first().cloned().unwrap_or_else(|| provider.clone());
+            let tool_tokens = crate::compaction::estimate_tool_tokens(&available_tools);
             let auto_compact = self.auto_compaction_enabled()?;
             let context = self.build_dispatch_context(
                 record,
-                Some(&provider),
+                Some(&dispatch_provider),
                 &memories,
                 reference.as_ref(),
                 flow_prompt.as_deref(),
                 completion_prompt.as_deref(),
                 expert_turn,
+                tool_tokens,
                 auto_compact,
                 Some(&emit),
             )?;
@@ -3059,6 +3116,18 @@ impl Runtime {
                     return Err(error);
                 }
             };
+            if let Some(usage) = &reply.usage {
+                let budget = providers::effective_budget(Some(&dispatch_provider));
+                record.context_metadata = Some(crate::compaction::PersistedContextMetadata {
+                    model: dispatch_provider.model.clone(),
+                    reported_input_tokens: Some(usage.input_tokens),
+                    reported_output_tokens: Some(usage.output_tokens),
+                    context_window: budget.context_window,
+                    output_reserve: budget.output_reserve,
+                    tool_tokens,
+                    measured_message_count: record.messages.len(),
+                });
+            }
             if expert_turn {
                 if specific_help {
                     let guidance = execution::bounded(&reply.content, 4000);
@@ -8163,6 +8232,7 @@ mod tests {
             reflection_draft: None,
             workflow: None,
             checkpoint: None,
+            context_metadata: None,
         };
         persist(&runtime.path(id), &record).unwrap();
         let reopened = Runtime::open(runtime.store.clone()).unwrap();
@@ -9350,6 +9420,7 @@ mod history_page_tests {
                 reflection_draft: None,
                 workflow: None,
                 checkpoint: None,
+                context_metadata: None,
             };
             persist(&runtime.path(record.id), &record).unwrap();
         }
@@ -9474,6 +9545,7 @@ mod history_page_tests {
             reflection_draft: None,
             workflow: None,
             checkpoint: None,
+            context_metadata: None,
         };
         persist(&runtime.path(record_id), &record).unwrap();
 
@@ -9546,6 +9618,7 @@ mod history_page_tests {
             reflection_draft: None,
             workflow: None,
             checkpoint: None,
+            context_metadata: None,
         };
         let before = runtime.active_context_tokens(&record);
         assert!(
@@ -9600,6 +9673,7 @@ mod history_page_tests {
                 compact_before_index: 3,
                 automatic: true,
             }),
+            context_metadata: None,
         };
         let result = crate::compaction::search_history(&record, "7474", 6).unwrap();
         assert_eq!(result["count"], 2);
@@ -9656,9 +9730,21 @@ mod history_page_tests {
             reflection_draft: None,
             workflow: None,
             checkpoint: None,
+            context_metadata: None,
         };
         let packed = runtime
-            .build_dispatch_context(&mut record, None, &[], None, None, None, false, true, None)
+            .build_dispatch_context(
+                &mut record,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                false,
+                0,
+                true,
+                None,
+            )
             .unwrap();
         assert!(Runtime::context_fits(&packed).unwrap());
         let state = record.checkpoint.as_ref().expect("checkpoint created");
@@ -9709,6 +9795,7 @@ mod history_page_tests {
             reflection_draft: None,
             workflow: None,
             checkpoint: None,
+            context_metadata: None,
         };
         let err = runtime
             .build_dispatch_context(
@@ -9719,10 +9806,112 @@ mod history_page_tests {
                 None,
                 None,
                 false,
+                0,
                 true,
                 None,
             )
             .unwrap_err();
         assert!(err.contains("exceed the request size limit"));
+    }
+
+    #[test]
+    fn model_aware_budgets_and_reported_usage_reset_on_edit_or_model_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().to_path_buf()).unwrap());
+        let workspace = store.add_workspace(dir.path().to_path_buf()).unwrap();
+        let runtime = Runtime::open(store).unwrap();
+        let ollama = Provider {
+            id: Uuid::new_v4(),
+            name: "Local Ollama".into(),
+            kind: "ollama".into(),
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "qwen2.5-coder:14b".into(),
+        };
+        let cloud = Provider {
+            id: Uuid::new_v4(),
+            name: "Claude".into(),
+            kind: "claude-api".into(),
+            base_url: "https://api.anthropic.com/v1".into(),
+            model: "claude-sonnet-4".into(),
+        };
+        let mut messages = vec![json!({"role":"system","content":SYSTEM})];
+        for i in 0..8 {
+            messages
+                .push(json!({"role":"user","content":format!("turn {i}: {}", "a".repeat(1_500))}));
+            messages.push(json!({"role":"assistant","content":"ok"}));
+        }
+        let mut record = Record {
+            id: Uuid::new_v4(),
+            workspace_id: workspace.id,
+            chat_id: None,
+            created_at: 400,
+            provider_id: ollama.id,
+            model: ollama.model.clone(),
+            target: Target::Local,
+            plan: false,
+            status: "completed".into(),
+            messages,
+            activity: None,
+            prior_messages: vec![],
+            objective: TaskObjective::default(),
+            history_private: None,
+            context: crate::agent_context::Selection::default(),
+            instruction_snapshot: String::new(),
+            escalations_used: 0,
+            reflection_expert_id: None,
+            reflection_draft: None,
+            workflow: None,
+            checkpoint: None,
+            context_metadata: Some(crate::compaction::PersistedContextMetadata {
+                model: ollama.model.clone(),
+                reported_input_tokens: Some(2_450),
+                reported_output_tokens: Some(120),
+                context_window: 8_192,
+                output_reserve: 4_096,
+                tool_tokens: 600,
+                measured_message_count: 17,
+            }),
+        };
+
+        // Matching message count + model uses reported usage (estimated = false).
+        let reported = runtime.context_status_for(&record, Some(&ollama)).unwrap();
+        assert!(!reported.estimated);
+        assert_eq!(reported.used_tokens, 2_450);
+        assert_eq!(reported.reported_input_tokens, Some(2_450));
+        assert_eq!(reported.reported_output_tokens, Some(120));
+        assert_eq!(reported.budget_tokens, 4_096);
+        assert_eq!(reported.output_reserve, 4_096);
+        assert_eq!(reported.tool_tokens, 600);
+
+        // Switching models (e.g. Unity handoff) invalidates reported usage -> estimated = true and updates budget.
+        let switched = runtime.context_status_for(&record, Some(&cloud)).unwrap();
+        assert!(switched.estimated);
+        assert_eq!(switched.reported_input_tokens, None);
+        assert!(switched.budget_tokens > reported.budget_tokens);
+
+        // Editing / appending a message invalidates reported usage -> estimated = true.
+        record
+            .messages
+            .push(json!({"role":"user","content":"follow-up"}));
+        let edited = runtime.context_status_for(&record, Some(&ollama)).unwrap();
+        assert!(edited.estimated);
+        assert_eq!(edited.reported_input_tokens, None);
+
+        // Ollama (4096 input budget) compacts earlier than 15,000 tokens when tool_tokens push it >= 75%.
+        assert!(runtime
+            .build_dispatch_context(
+                &mut record,
+                Some(&ollama),
+                &[],
+                None,
+                None,
+                None,
+                false,
+                600,
+                true,
+                None
+            )
+            .is_ok());
+        assert!(record.checkpoint.is_some());
     }
 }
