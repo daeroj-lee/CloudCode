@@ -6,9 +6,41 @@ export type NativeAuth = { providerId: string; sessionId: string; status: string
 export type NativeTarget = { kind: 'local' } | { kind: 'ssh'; alias: string; root: string; forwards: { localPort: number; remotePort: number }[] };
 export type NativeSession = { id: string; target: NativeTarget; exited: boolean };
 export type NativeActivity={unity?:{tier:"Worker"|"Expert";paidTurnsUsed:number;maxPaidTurns:number};durationMs:number;state:string;steps:{id:string;kind:string;title:string;status:string;durationMs:number;result:string;tier?:string;model?:string}[]};
-export type NativeRun = { context?:AgentContextSelection; id: string; workspaceId: string; chatId?: string; providerId: string; model: string; target: NativeTarget; plan: boolean; status: string; activity?:NativeActivity; messages: { role: string; content?: string; imageAttachments?:{id:string;workspaceId:string;name:string;mime:string}[] }[] };
-export type NativeRunSummary = Pick<NativeRun, 'id' | 'chatId' | 'status' | 'context' | 'activity' | 'messages' | 'providerId' | 'model' | 'target' | 'plan'> & { promptPreview: string; failedActions?: NativeActivity['steps'] };
-export type NativeEvent = { activity?:NativeActivity; kind: string; tier?: "Worker" | "Expert"; auth?: NativeAuth; sessionId?: string; runId?: string; text?: string; bytes?: number[]; state?: string; tool?: string; approvalId?: string; expiresAt?: number; arguments?: Record<string, unknown>; target?: NativeTarget };
+export type TaskCheckpoint = {
+  objective: string;
+  instructions: string;
+  chosenModels: string[];
+  workflowStage?: string | null;
+  completedActions: string[];
+  failures: string[];
+  verifiedTestResults: string[];
+  workspace: string;
+  target: string;
+  unpublishedPrDraft?: string | null;
+  outstandingWork: string[];
+  blockers: string[];
+  compactedMessages: number;
+  preservedTurns: number;
+  privateContext: boolean;
+  createdAt: number;
+  summary: string;
+};
+export type CheckpointState = { checkpoint: TaskCheckpoint; compactBeforeIndex: number; automatic: boolean };
+export type ContextStatus = {
+  usedTokens: number;
+  budgetTokens: number;
+  percent: number;
+  thresholdPercent: number;
+  estimated: boolean;
+  autoCompact: boolean;
+  compacted: boolean;
+  compactBeforeIndex?: number;
+  retainedTurns?: number;
+  checkpoint?: TaskCheckpoint | null;
+};
+export type NativeRun = { context?:AgentContextSelection; checkpoint?:CheckpointState; id: string; workspaceId: string; chatId?: string; providerId: string; model: string; target: NativeTarget; plan: boolean; status: string; activity?:NativeActivity; messages: { role: string; content?: string; imageAttachments?:{id:string;workspaceId:string;name:string;mime:string}[] }[] };
+export type NativeRunSummary = Pick<NativeRun, 'id' | 'chatId' | 'status' | 'context' | 'checkpoint' | 'activity' | 'messages' | 'providerId' | 'model' | 'target' | 'plan'> & { promptPreview: string; failedActions?: NativeActivity['steps'] };
+export type NativeEvent = { activity?:NativeActivity; kind: string; tier?: "Worker" | "Expert"; auth?: NativeAuth; sessionId?: string; runId?: string; text?: string; bytes?: number[]; state?: string; tool?: string; approvalId?: string; expiresAt?: number; arguments?: Record<string, unknown>; target?: NativeTarget; automatic?: boolean; status?: ContextStatus };
 export type ApprovalReview = { workspaceId: string; chatId: string | null; runId: string; approvalId: string; expiresAt: number };
 export type NativeRouteConfig = { providerIds: string[]; localOnly: boolean; expertProviderIds: string[]; maxEscalationsPerTask: number; confirmBeforeEscalation: boolean; firstResponderEnabled?: boolean; firstResponderId?: string | null };
 export type NativeSkillDraft = {id: null; tag: string; prompt: string; description: string; revision: null};
@@ -43,6 +75,8 @@ export const nativeRuntime = {
   close: (sessionId: string) => invoke<void>('terminal_close', { sessionId }),
   history: (workspaceId:string,chatId:string|undefined,offset:number)=>invoke<{messages:(NativeRun['messages'][number]&{runId:string;index:number;activity?:NativeActivity;canDistill?:boolean;pullRequestDraft?:{title:string;body:string}})[];total:number;offset:number}>('agent_chat_history',{workspaceId,chatId:chatId||null,offset}),
   records: (workspaceId: string, chatId?: string) => invoke<NativeRunSummary[]>('agent_records', { workspaceId, chatId: chatId || null, compact: true }),
+  contextStatus: (workspaceId: string, chatId?: string, runId?: string, providerId?: string) => invoke<ContextStatus>('agent_context_status', { workspaceId, chatId: chatId || null, runId: runId || null, providerId: providerId || null }),
+  compactConversation: (workspaceId: string, chatId?: string, runId?: string, providerId?: string) => invoke<ContextStatus>('agent_compact', { workspaceId, chatId: chatId || null, runId: runId || null, providerId: providerId || null }),
   record: async (workspaceId: string, chatId: string | undefined, recordId: string) => {
     const [record] = await invoke<NativeRun[]>('agent_records', { workspaceId, chatId: chatId || null, recordId });
     return record;
