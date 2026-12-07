@@ -33,5 +33,7 @@ jobs:
           pnpm run typecheck
           pnpm run build
           pnpm run rust:ui:build
+      - name: Run Node tests
+        run: pnpm run test
       - name: Run Rust unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --workspace
