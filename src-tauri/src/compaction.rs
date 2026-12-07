@@ -439,6 +439,87 @@ pub fn search_history(
     }))
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnrichmentProposal {
+    pub narrative_summary: String,
+    #[serde(default)]
+    pub proposed_next_steps: Vec<String>,
+}
+
+fn contains_proof_or_approval_inflation(text: &str, has_verified_tests: bool) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let blocked = [
+        "approval granted",
+        "pre-approved",
+        "auto-approved",
+        "restore approval",
+        "pr published",
+        "pr merged",
+        "pushed to remote",
+    ];
+    if blocked.iter().any(|phrase| lower.contains(phrase)) {
+        return true;
+    }
+    if !has_verified_tests && (lower.contains("tests passed") || lower.contains("verified pass")) {
+        return true;
+    }
+    false
+}
+
+pub fn apply_checkpoint_enrichment(
+    checkpoint: &mut TaskCheckpoint,
+    raw_json: &str,
+) -> std::result::Result<(), String> {
+    let trimmed = raw_json.trim();
+    let proposal: EnrichmentProposal = serde_json::from_str(trimmed)
+        .map_err(|_| "Checkpoint enrichment returned invalid JSON.".to_string())?;
+    let narrative = proposal.narrative_summary.trim();
+    if narrative.is_empty() || narrative.chars().count() > 2_000 {
+        return Err("Checkpoint enrichment narrative summary is empty or oversized.".into());
+    }
+    if proposal.proposed_next_steps.len() > 10 {
+        return Err("Checkpoint enrichment proposed too many next steps.".into());
+    }
+    let has_verified_tests = !checkpoint.verified_test_results.is_empty();
+    if contains_proof_or_approval_inflation(narrative, has_verified_tests) {
+        return Err(
+            "Checkpoint enrichment attempted to claim unverified proof or approvals.".into(),
+        );
+    }
+    let mut sanitized_steps = Vec::new();
+    for step in &proposal.proposed_next_steps {
+        let s = step.trim();
+        if s.is_empty() || s.chars().count() > 240 {
+            return Err("Checkpoint enrichment proposed an invalid next step.".into());
+        }
+        if contains_proof_or_approval_inflation(s, has_verified_tests) {
+            return Err(
+                "Checkpoint enrichment next step attempted proof or approval inflation.".into(),
+            );
+        }
+        sanitized_steps.push(format!("Proposed: {s}"));
+    }
+    // Never mutate verified_test_results, failures, completed_actions, target,
+    // private_context, or unpublished_pr_draft. Only append narrative and proposed steps.
+    let base_summary = checkpoint
+        .summary
+        .split("\nNarrative enhancement:\n")
+        .next()
+        .unwrap_or(&checkpoint.summary)
+        .to_string();
+    checkpoint.summary = format!(
+        "{base_summary}\nNarrative enhancement:\n{}",
+        execution::bounded(narrative, 1_500)
+    );
+    for step in sanitized_steps {
+        if !checkpoint.outstanding_work.contains(&step) {
+            checkpoint.outstanding_work.push(step);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,5 +551,48 @@ mod tests {
         assert!(text.contains("does not prove unverified actions succeeded"));
         assert!(text.contains("restore expired approvals"));
         assert!(text.contains("search_history"));
+    }
+
+    #[test]
+    fn apply_checkpoint_enrichment_rejects_malformed_and_proof_inflation() {
+        let mut cp = TaskCheckpoint {
+            objective: "Fix bug".into(),
+            summary: "Objective: Fix bug".into(),
+            verified_test_results: vec![],
+            failures: vec!["cargo test failed".into()],
+            target: "Local".into(),
+            private_context: true,
+            ..Default::default()
+        };
+        let original = cp.clone();
+
+        // Malformed JSON leaves checkpoint intact.
+        assert!(apply_checkpoint_enrichment(&mut cp, "not json").is_err());
+        assert_eq!(cp.summary, original.summary);
+
+        // Proof inflation when verified_test_results is empty is rejected.
+        assert!(apply_checkpoint_enrichment(
+            &mut cp,
+            r#"{"narrativeSummary":"All tests passed and approval granted.","proposedNextSteps":[]}"#
+        )
+        .is_err());
+        assert_eq!(cp.summary, original.summary);
+        assert_eq!(cp.verified_test_results, original.verified_test_results);
+
+        // Valid enrichment improves narrative and proposed steps without touching authoritative fields.
+        apply_checkpoint_enrichment(
+            &mut cp,
+            r#"{"narrativeSummary":"Investigated parser failure in agent.rs.","proposedNextSteps":["Inspect line 42"]}"#,
+        )
+        .unwrap();
+        assert!(cp
+            .summary
+            .contains("Investigated parser failure in agent.rs."));
+        assert!(cp
+            .outstanding_work
+            .contains(&"Proposed: Inspect line 42".to_string()));
+        assert_eq!(cp.failures, original.failures);
+        assert_eq!(cp.target, original.target);
+        assert_eq!(cp.private_context, original.private_context);
     }
 }
