@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { IssueTaskStore } from '../desktop/issue-task-store.mjs';
@@ -10,7 +10,7 @@ import { WorkspaceToolService } from '../desktop/workspace-tools.mjs';
 import { AgentLoop } from '../desktop/agent-loop.mjs';
 
 async function fixture(t, approve = async () => true) {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'cloudcode-worktree-'));
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'cloudcode-worktree-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const repository = path.join(root, 'repo');
   const { mkdir } = await import('node:fs/promises'); await mkdir(repository);
