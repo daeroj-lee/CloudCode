@@ -43,6 +43,24 @@ pub struct CheckpointState {
     pub automatic: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedContextMetadata {
+    pub model: String,
+    #[serde(default)]
+    pub reported_input_tokens: Option<usize>,
+    #[serde(default)]
+    pub reported_output_tokens: Option<usize>,
+    #[serde(default)]
+    pub context_window: usize,
+    #[serde(default)]
+    pub output_reserve: usize,
+    #[serde(default)]
+    pub tool_tokens: usize,
+    #[serde(default)]
+    pub measured_message_count: usize,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextStatus {
@@ -57,6 +75,16 @@ pub struct ContextStatus {
     pub compact_before_index: usize,
     #[serde(default)]
     pub retained_turns: usize,
+    #[serde(default)]
+    pub output_reserve: usize,
+    #[serde(default)]
+    pub tool_tokens: usize,
+    #[serde(default)]
+    pub reported_input_tokens: Option<usize>,
+    #[serde(default)]
+    pub reported_output_tokens: Option<usize>,
+    #[serde(default)]
+    pub model: Option<String>,
     pub checkpoint: Option<TaskCheckpoint>,
 }
 
@@ -70,6 +98,17 @@ impl TaskCheckpoint {
             )
         })
     }
+}
+
+pub fn estimate_tool_tokens(tools: &Value) -> usize {
+    let Some(list) = tools.as_array() else {
+        return 0;
+    };
+    if list.is_empty() {
+        return 0;
+    }
+    let bytes = serde_json::to_vec(list).map(|v| v.len()).unwrap_or(0);
+    (bytes + 3) / 4
 }
 
 pub fn estimate_tokens(messages: &[Value]) -> usize {

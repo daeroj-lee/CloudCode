@@ -1112,6 +1112,7 @@ fn infer_context(
                 name: call["name"].as_str().ok_or("Invalid tool name.")?.into(),
                 arguments: call["arguments"].clone(),
             }],
+            usage: None,
         });
     }
     let content = value["content"]
@@ -1122,6 +1123,7 @@ fn infer_context(
     Ok(Reply {
         content,
         calls: vec![],
+        usage: None,
     })
 }
 
