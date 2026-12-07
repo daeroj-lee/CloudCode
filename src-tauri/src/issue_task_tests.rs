@@ -345,6 +345,7 @@ async fn issue_agent_edits_isolated_worktree_runs_failed_then_passing_tests_and_
     });
     let runtime = f.runtime.clone();
     let owned = runtime.clone();
+    let (finished, mut completion) = tokio::sync::mpsc::unbounded_channel();
     let emit: execution::Events = Arc::new(move |event| {
         if event["kind"] == "approval" {
             owned
@@ -354,6 +355,14 @@ async fn issue_agent_edits_isolated_worktree_runs_failed_then_passing_tests_and_
                     true,
                 )
                 .unwrap();
+        }
+        if event["kind"] == "state"
+            && matches!(
+                event["state"].as_str(),
+                Some("completed" | "failed" | "cancelled")
+            )
+        {
+            let _ = finished.send(event["state"].clone());
         }
     });
     let child = f.task.worktree_workspace_id.unwrap();
@@ -380,12 +389,11 @@ async fn issue_agent_edits_isolated_worktree_runs_failed_then_passing_tests_and_
             Ok(())
         })
         .unwrap();
-    for _ in 0..600 {
-        if runtime.active(child).unwrap().is_none() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-    }
+    let final_state = tokio::time::timeout(std::time::Duration::from_secs(30), completion.recv())
+        .await
+        .expect("Issue task did not emit a terminal state")
+        .expect("Issue task completion channel closed");
+    assert_eq!(final_state, "completed");
     assert!(runtime.active(child).unwrap().is_none());
     fixture.join().unwrap();
     let task = runtime

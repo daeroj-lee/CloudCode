@@ -3095,7 +3095,7 @@ impl Runtime {
                             .as_object_mut()
                             .and_then(|object| object.remove("retainedOutput"))
                             .and_then(|v| v.as_str().map(str::to_owned));
-                        let display = value.to_string();
+                        let mut display = value.to_string();
                         if let Some(output) = value["output"]
                             .as_str()
                             .filter(|_| value["exitCode"].is_i64())
@@ -3103,16 +3103,13 @@ impl Runtime {
                         {
                             let full_text = retained_output.as_deref().unwrap_or(&output);
                             if full_text.chars().nth(MAX_TOOL_OUTPUT_CHARS).is_some() {
-                                if let Ok((output_id, path)) = crate::tool_output::save_task_output(
+                                retain_full_tool_output(
                                     self.store.root(),
                                     record.id,
                                     full_text,
-                                ) {
-                                    value["outputId"] = json!(output_id);
-                                    value["fullOutputPath"] = json!(path.to_string_lossy());
-                                    value["retentionPolicy"] =
-                                        json!(crate::tool_output::retention_policy());
-                                }
+                                    &mut value,
+                                );
+                                display = value.to_string();
                             } else if let Some(object) = value.as_object_mut() {
                                 object.remove("retainedTruncated");
                                 object.remove("retainedLimitBytes");
@@ -3219,6 +3216,22 @@ impl Runtime {
             }
         }
         Err(format!("Task reached the {MAX_MODEL_TURNS}-turn safety limit. Review the results before explicitly resuming."))
+    }
+}
+
+fn retain_full_tool_output(root: &std::path::Path, run_id: Uuid, output: &str, value: &mut Value) {
+    match crate::tool_output::save_task_output(root, run_id, output) {
+        Ok((output_id, path)) => {
+            value["outputId"] = json!(output_id);
+            value["fullOutputPath"] = json!(path.to_string_lossy());
+            value["retentionPolicy"] = json!(crate::tool_output::retention_policy());
+        }
+        Err(error) => {
+            value["retentionError"] = json!(format!(
+                "Full command output could not be retained; only the output excerpt is available: {}",
+                execution::bounded(&error, 512)
+            ));
+        }
     }
 }
 
@@ -6688,7 +6701,23 @@ mod tests {
         let plan = super::scoped_tools(registry.clone(), true);
         let act = super::scoped_tools(registry, false);
         assert_eq!(act.len(), super::MAX_ACTIVE_TOOLS);
-        assert_eq!(plan.len(), 7);
+        let plan_names: HashSet<_> = plan
+            .iter()
+            .map(|tool| tool.definition["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            plan_names,
+            HashSet::from([
+                "read_file",
+                "list_directory",
+                "search_files",
+                "glob_files",
+                "load_skill",
+                "search_memory",
+                "read_tool_output",
+                "todo_write",
+            ])
+        );
         assert!(plan.iter().all(|tool| tool.read_only));
         let validate = super::validate_tool_arguments;
         assert!(validate(&plan, "execute_command", &json!({"command":"echo 1"})).is_err());
@@ -6735,6 +6764,22 @@ mod tests {
         assert!(capped.starts_with("start") && capped.ends_with("end"));
         assert!(capped.contains("[OUTPUT TRUNCATED]"));
         assert_eq!(super::bound_tool_output("short"), "short");
+    }
+
+    #[test]
+    fn retained_output_save_failure_preserves_exit_status_and_reports_the_error() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("tool-logs"), "not a directory").unwrap();
+        let mut value = json!({"exitCode":1,"output":"test failed"});
+        super::retain_full_tool_output(temp.path(), Uuid::new_v4(), "full failure", &mut value);
+        assert_eq!(value["exitCode"], 1);
+        assert_eq!(value["output"], "test failed");
+        assert!(value["retentionError"]
+            .as_str()
+            .unwrap()
+            .contains("could not be retained"));
+        assert!(value.get("outputId").is_none());
+        assert!(value.get("fullOutputPath").is_none());
     }
 
     #[test]
