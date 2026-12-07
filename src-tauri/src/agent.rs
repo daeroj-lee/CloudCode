@@ -429,6 +429,7 @@ struct Active {
     preview: Mutex<Option<Value>>,
     cancel: Arc<AtomicBool>,
     generation: Arc<AtomicBool>,
+    reroute: AtomicBool,
     steering: Mutex<Vec<String>>,
     approval: Mutex<Option<(Uuid, oneshot::Sender<bool>)>>,
 }
@@ -1282,14 +1283,6 @@ impl Runtime {
             .lock()
             .map_err(|_| "Task state unavailable.")?;
         if !self
-            .runs
-            .lock()
-            .map_err(|_| "Task state unavailable.")?
-            .is_empty()
-        {
-            return Err("Stop active tasks before changing Autoroute connections.".into());
-        }
-        if !self
             .probes
             .lock()
             .map_err(|_| "Probe state unavailable.")?
@@ -1297,7 +1290,24 @@ impl Runtime {
         {
             return Err("Cancel or finish the model check before changing Autoroute.".into());
         }
-        self.router.save(config, &self.providers()?)?;
+        let previous = self.router.config()?;
+        self.router.save(config.clone(), &self.providers()?)?;
+        if previous.provider_ids != config.provider_ids
+            || previous.local_only != config.local_only
+            || previous.first_responder_enabled != config.first_responder_enabled
+            || previous.first_responder_id != config.first_responder_id
+        {
+            // Active tasks keep their chat and history; the next model request uses the saved selection.
+            for run in self
+                .runs
+                .lock()
+                .map_err(|_| "Task state unavailable.")?
+                .values()
+            {
+                run.reroute.store(true, Ordering::SeqCst);
+                run.generation.store(true, Ordering::SeqCst);
+            }
+        }
         self.forge_reviews.invalidate_experts();
         self.verified
             .lock()
@@ -1932,6 +1942,7 @@ impl Runtime {
             preview: Mutex::new(None),
             cancel: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicBool::new(false)),
+            reroute: AtomicBool::new(false),
             steering: Mutex::new(vec![]),
             approval: Mutex::new(None),
         });
@@ -2252,6 +2263,7 @@ impl Runtime {
             let steering: Vec<_> = {
                 let mut queue = run.steering.lock().map_err(|e| e.to_string())?;
                 run.generation.store(false, Ordering::SeqCst);
+                run.reroute.store(false, Ordering::SeqCst);
                 queue.drain(..).collect()
             };
             if !steering.is_empty() {
@@ -2623,6 +2635,11 @@ impl Runtime {
                 Ok(reply) => reply,
                 Err(error) => {
                     if !run.steering.lock().map_err(|e| e.to_string())?.is_empty() {
+                        continue;
+                    }
+                    if run.reroute.swap(false, Ordering::SeqCst) && !run.cancel.load(Ordering::SeqCst) {
+                        run.generation.store(false, Ordering::SeqCst);
+                        emit(json!({"kind":"route","text":"Worker selection changed; applying it to the next request."}));
                         continue;
                     }
                     if expert_turn && !run.cancel.load(Ordering::SeqCst) {
@@ -7552,6 +7569,7 @@ mod tests {
             preview: Mutex::new(None),
             cancel: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicBool::new(false)),
+            reroute: AtomicBool::new(false),
             steering: Mutex::new(vec![]),
             approval: Mutex::new(Some((approval, send))),
         });
