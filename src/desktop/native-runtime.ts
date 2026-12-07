@@ -34,6 +34,8 @@ export type ContextStatus = {
   estimated: boolean;
   autoCompact: boolean;
   compacted: boolean;
+  compactBeforeIndex?: number;
+  retainedTurns?: number;
   checkpoint?: TaskCheckpoint | null;
 };
 export type NativeRun = { context?:AgentContextSelection; checkpoint?:CheckpointState; id: string; workspaceId: string; chatId?: string; providerId: string; model: string; target: NativeTarget; plan: boolean; status: string; activity?:NativeActivity; messages: { role: string; content?: string; imageAttachments?:{id:string;workspaceId:string;name:string;mime:string}[] }[] };

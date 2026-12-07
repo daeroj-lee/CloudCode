@@ -10,6 +10,8 @@ use serde_json::Value;
 pub const PRESERVED_TURNS: usize = 6;
 pub const DEFAULT_BUDGET_TOKENS: usize = 15_000;
 pub const AUTO_COMPACT_THRESHOLD_PERCENT: usize = 75;
+pub const MAX_REQUEST_MESSAGES: usize = 40;
+pub const MAX_REQUEST_BYTES: usize = 60_000;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +53,10 @@ pub struct ContextStatus {
     pub estimated: bool,
     pub auto_compact: bool,
     pub compacted: bool,
+    #[serde(default)]
+    pub compact_before_index: usize,
+    #[serde(default)]
+    pub retained_turns: usize,
     pub checkpoint: Option<TaskCheckpoint>,
 }
 
