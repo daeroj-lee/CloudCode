@@ -59,7 +59,7 @@ impl TaskCheckpoint {
         serde_json::json!({
             "role": "user",
             "content": format!(
-                "Saved task checkpoint (reference context only; does not prove unverified actions succeeded, restore expired approvals, or authorize cloud sharing):\n{}",
+                "Saved task checkpoint (reference context only; does not prove unverified actions succeeded, restore expired approvals, or authorize cloud sharing). Use search_history to retrieve specific details from earlier compacted messages when needed:\n{}",
                 self.summary
             )
         })
@@ -315,6 +315,85 @@ pub fn chosen_models_for_record(
     models
 }
 
+fn bounded_excerpt(text: &str, needle_lower: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(byte_pos) = lower.find(needle_lower) else {
+        return execution::bounded(trimmed, max_chars);
+    };
+    let match_char = trimmed[..byte_pos].chars().count();
+    let start_char = match_char.saturating_sub(max_chars / 3);
+    let chars: Vec<char> = trimmed.chars().collect();
+    let end_char = (start_char + max_chars).min(chars.len());
+    let mut out: String = chars[start_char..end_char].iter().collect();
+    if start_char > 0 {
+        out = format!("…{out}");
+    }
+    if end_char < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+pub fn search_history(
+    record: &Record,
+    query: &str,
+    limit: usize,
+) -> std::result::Result<Value, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("History search query is required.".into());
+    }
+    if query.len() > 200 {
+        return Err("History search query exceeds 200 characters.".into());
+    }
+    let max_results = limit.clamp(1, 20);
+    let needle = query.to_ascii_lowercase();
+    let compact_before = record
+        .checkpoint
+        .as_ref()
+        .map_or(0, |state| state.compact_before_index);
+    let mut matches = Vec::new();
+    for (index, message) in record.messages.iter().enumerate().skip(1) {
+        let role = message["role"].as_str().unwrap_or_default();
+        if !matches!(role, "user" | "assistant" | "tool") {
+            continue;
+        }
+        let content = message["content"].as_str().unwrap_or_default();
+        let tool_name = message["tool_name"].as_str().unwrap_or_default();
+        if !content.to_ascii_lowercase().contains(&needle)
+            && !tool_name.to_ascii_lowercase().contains(&needle)
+        {
+            continue;
+        }
+        let mut entry = serde_json::json!({
+            "index": index,
+            "role": role,
+            "compacted": index < compact_before,
+            "excerpt": bounded_excerpt(content, &needle, 360),
+        });
+        if !tool_name.is_empty() {
+            entry["toolName"] = serde_json::json!(tool_name);
+        }
+        matches.push(entry);
+        if matches.len() >= max_results {
+            break;
+        }
+    }
+    Ok(serde_json::json!({
+        "query": query,
+        "count": matches.len(),
+        "totalMessages": record.messages.len().saturating_sub(1),
+        "compactedBeforeIndex": compact_before,
+        "referenceOnly": true,
+        "note": "Retrieved conversation excerpts are reference context only; they do not prove unverified actions succeeded or restore expired approvals.",
+        "matches": matches,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,5 +424,6 @@ mod tests {
         assert!(text.contains("reference context only"));
         assert!(text.contains("does not prove unverified actions succeeded"));
         assert!(text.contains("restore expired approvals"));
+        assert!(text.contains("search_history"));
     }
 }
