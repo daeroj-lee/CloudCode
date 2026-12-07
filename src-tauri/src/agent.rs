@@ -2184,6 +2184,7 @@ impl Runtime {
         let mut observed = HashSet::new();
         let mut stalled_tool_turns = 0;
         let mut incomplete_turns = 0;
+        let mut last_omitted_tools: Vec<String> = Vec::new();
         let mut completion_reminder = String::new();
         let mut requested_help = false;
         let mut parse_failures = 0;
@@ -2394,7 +2395,68 @@ impl Runtime {
                     flow.allow(tool["function"]["name"].as_str().unwrap_or_default())
                 });
             }
-            let tools = scoped_tools(available_tools, record.plan);
+            let mut required_essential: Vec<&str> =
+                vec!["read_file", "list_directory", "search_files", "glob_files"];
+            if let Some(flow) = &record.workflow {
+                required_essential.push("workflow_complete_stage");
+                match flow.phase {
+                    crate::workflow::Phase::Work => {
+                        required_essential.extend([
+                            "edit_file",
+                            "write_file",
+                            "execute_command",
+                            "run_tests",
+                        ]);
+                    }
+                    crate::workflow::Phase::Review => {
+                        required_essential.push("run_tests");
+                    }
+                    crate::workflow::Phase::Finish => {
+                        if available_tools.as_array().is_some_and(|list| {
+                            list.iter().any(|t| {
+                                t["function"]["name"].as_str() == Some("save_pull_request_draft")
+                            })
+                        }) {
+                            required_essential.push("save_pull_request_draft");
+                        }
+                    }
+                    crate::workflow::Phase::Plan => {}
+                }
+            } else if !record.plan {
+                required_essential.extend([
+                    "edit_file",
+                    "write_file",
+                    "execute_command",
+                    "run_tests",
+                ]);
+            }
+            let selected_tools =
+                select_scoped_tools(available_tools, record.plan, &required_essential)?;
+            if !selected_tools.omitted_optional.is_empty()
+                && selected_tools.omitted_optional != last_omitted_tools
+            {
+                let preview = selected_tools
+                    .omitted_optional
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let suffix = if selected_tools.omitted_optional.len() > 5 {
+                    format!(" (+{} more)", selected_tools.omitted_optional.len() - 5)
+                } else {
+                    String::new()
+                };
+                emit(json!({
+                    "kind": "route",
+                    "text": format!(
+                        "Omitted {} optional integration tool(s) to preserve essential tools ({MAX_ACTIVE_TOOLS}-tool limit): {preview}{suffix}",
+                        selected_tools.omitted_optional.len()
+                    ),
+                }));
+                last_omitted_tools = selected_tools.omitted_optional.clone();
+            }
+            let tools = selected_tools.tools;
             let pending = if record.workflow.is_some() {
                 vec![]
             } else {
@@ -3200,34 +3262,114 @@ struct ScopedTool {
     read_only: bool,
 }
 
-fn scoped_tools(registry: Value, plan: bool) -> Vec<ScopedTool> {
+struct ScopedRegistry {
+    tools: Vec<ScopedTool>,
+    omitted_optional: Vec<String>,
+}
+
+fn is_essential_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "list_directory"
+            | "search_files"
+            | "glob_files"
+            | "edit_file"
+            | "write_file"
+            | "execute_command"
+            | "run_tests"
+            | "todo_write"
+            | "load_skill"
+            | "search_memory"
+            | "store_memory"
+            | "search_history"
+            | "read_tool_output"
+            | "workflow_complete_stage"
+            | "save_pull_request_draft"
+    )
+}
+
+fn select_scoped_tools(
+    registry: Value,
+    plan: bool,
+    required_essential: &[&str],
+) -> Result<ScopedRegistry> {
     let Value::Array(definitions) = registry else {
-        return Vec::new();
+        return Err("Invalid tool registry.".into());
     };
-    definitions
-        .into_iter()
-        .map(|definition| ScopedTool {
-            read_only: matches!(
-                definition["function"]["name"].as_str(),
-                Some(
-                    "read_file"
-                        | "list_directory"
-                        | "search_files"
-                        | "glob_files"
-                        | "todo_write"
-                        | "load_skill"
-                        | "search_memory"
-                        | "search_web"
-                        | "read_url"
-                        | "browse_page"
-                        | "workflow_complete_stage"
-                )
-            ),
+    let mut seen = std::collections::HashSet::new();
+    let mut essential = Vec::new();
+    let mut optional = Vec::new();
+    for definition in definitions {
+        let name = definition["function"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if name.is_empty() || !seen.insert(name.clone()) {
+            continue;
+        }
+        let read_only = matches!(
+            name.as_str(),
+            "read_file"
+                | "list_directory"
+                | "search_files"
+                | "glob_files"
+                | "todo_write"
+                | "load_skill"
+                | "search_memory"
+                | "search_history"
+                | "read_tool_output"
+                | "search_web"
+                | "read_url"
+                | "browse_page"
+                | "workflow_complete_stage"
+        );
+        if plan && !read_only {
+            continue;
+        }
+        let scoped = ScopedTool {
             definition,
-        })
-        .filter(|tool| !plan || tool.read_only)
-        .take(MAX_ACTIVE_TOOLS)
-        .collect()
+            read_only,
+        };
+        if is_essential_tool(&name) {
+            essential.push((name, scoped));
+        } else {
+            optional.push((name, scoped));
+        }
+    }
+    for required in required_essential {
+        if !essential.iter().any(|(name, _)| name == required) {
+            return Err(format!(
+                "Required essential tool '{required}' is unavailable in this configuration."
+            ));
+        }
+    }
+    if essential.len() > MAX_ACTIVE_TOOLS {
+        return Err(format!(
+            "Essential tools ({}) exceed the {MAX_ACTIVE_TOOLS}-tool limit.",
+            essential.len()
+        ));
+    }
+    let remaining = MAX_ACTIVE_TOOLS - essential.len();
+    let mut tools: Vec<ScopedTool> = essential.into_iter().map(|(_, t)| t).collect();
+    let mut omitted_optional = Vec::new();
+    for (index, (name, tool)) in optional.into_iter().enumerate() {
+        if index < remaining {
+            tools.push(tool);
+        } else {
+            omitted_optional.push(name);
+        }
+    }
+    Ok(ScopedRegistry {
+        tools,
+        omitted_optional,
+    })
+}
+
+fn scoped_tools(registry: Value, plan: bool) -> Vec<ScopedTool> {
+    select_scoped_tools(registry, plan, &[])
+        .map(|selected| selected.tools)
+        .unwrap_or_default()
 }
 
 fn validate_tool_arguments(tools: &[ScopedTool], name: &str, args: &Value) -> Result<()> {
@@ -6667,6 +6809,112 @@ mod tests {
         assert!(validate(&act, "run_tests", &json!({"command":null})).is_err());
         assert!(validate(&plan, "read_file", &json!({"path":1})).is_err());
         assert!(validate(&plan, "read_file", &json!({"path":"x","offset":0})).is_ok());
+    }
+
+    #[test]
+    fn reserve_essential_tools_under_overloaded_mcp_and_workflow_stages() {
+        let mut list = Vec::new();
+        for i in 0..30 {
+            list.push(providers::tool(
+                &format!("mcp_fixture_{i}"),
+                "Fixture",
+                json!({}),
+                &[],
+            ));
+        }
+        // Essential tools placed AFTER 30 MCP tools must still be reserved.
+        if let Value::Array(native) = super::native_tools(false) {
+            list.extend(native);
+        }
+        list.push(providers::tool("search_history", "History", json!({}), &[]));
+        list.push(providers::tool("read_tool_output", "Log", json!({}), &[]));
+        list.push(providers::tool(
+            "workflow_complete_stage",
+            "Workflow",
+            json!({}),
+            &[],
+        ));
+
+        let selected = super::select_scoped_tools(
+            Value::Array(list.clone()),
+            false,
+            &[
+                "edit_file",
+                "run_tests",
+                "search_history",
+                "read_tool_output",
+                "workflow_complete_stage",
+            ],
+        )
+        .unwrap();
+        assert_eq!(selected.tools.len(), super::MAX_ACTIVE_TOOLS);
+        let names: Vec<_> = selected
+            .tools
+            .iter()
+            .filter_map(|t| t.definition["function"]["name"].as_str())
+            .collect();
+        for essential in [
+            "edit_file",
+            "run_tests",
+            "search_history",
+            "read_tool_output",
+            "workflow_complete_stage",
+        ] {
+            assert!(
+                names.contains(&essential),
+                "missing essential tool {essential}"
+            );
+        }
+        assert!(!selected.omitted_optional.is_empty());
+        assert_eq!(selected.omitted_optional.last().unwrap(), "mcp_fixture_29");
+
+        // Plan mode filters out mutating tools first and keeps read-only essentials.
+        let plan_selected =
+            super::select_scoped_tools(Value::Array(list), true, &["read_file", "search_history"])
+                .unwrap();
+        assert!(plan_selected.tools.iter().all(|t| t.read_only));
+        assert!(super::select_scoped_tools(Value::Array(vec![]), false, &["edit_file"]).is_err());
+
+        // Workflow stages allow search_history and read_tool_output.
+        let pid = Uuid::new_v4();
+        let profile = Provider {
+            id: pid,
+            name: "Local".into(),
+            kind: "ollama".into(),
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "m".into(),
+        };
+        let def = crate::workflow::Definition {
+            instructions: "test".into(),
+            planner: crate::workflow::Binding {
+                provider_id: pid,
+                model: "m".into(),
+            },
+            worker: crate::workflow::Binding {
+                provider_id: pid,
+                model: "m".into(),
+            },
+            reviewer: crate::workflow::Binding {
+                provider_id: pid,
+                model: "m".into(),
+            },
+            finisher: crate::workflow::Binding {
+                provider_id: pid,
+                model: "m".into(),
+            },
+            max_cycles: 2,
+        };
+        let mut flow = crate::workflow::Run::new(def, &[profile], 0).unwrap();
+        for phase in [
+            crate::workflow::Phase::Plan,
+            crate::workflow::Phase::Work,
+            crate::workflow::Phase::Review,
+            crate::workflow::Phase::Finish,
+        ] {
+            flow.phase = phase;
+            assert!(flow.allow("search_history"));
+            assert!(flow.allow("read_tool_output"));
+        }
     }
 
     #[test]
