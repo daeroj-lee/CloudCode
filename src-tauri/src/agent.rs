@@ -3749,7 +3749,6 @@ fn select_scoped_tools(
     let Value::Array(definitions) = registry else {
         return Err("Invalid tool registry.".into());
     };
-<<<<<<< HEAD
     let mut seen = std::collections::HashSet::new();
     let mut essential = Vec::new();
     let mut optional = Vec::new();
@@ -7468,6 +7467,7 @@ mod tests {
                 "load_skill",
                 "search_memory",
                 "read_tool_output",
+                "search_history",
                 "todo_write",
             ])
         );
