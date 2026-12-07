@@ -1374,9 +1374,8 @@ mod commit_message_tests {
             base_url: "https://api.openai.com/v1".into(),
             model: "gpt-4o".into(),
         };
-        runtime
-            .save_provider(cloud.clone(), Some("sk-test".into()))
-            .unwrap();
+        // Local-only rejection must happen before credential lookup or cloud dispatch.
+        runtime.save_provider(cloud.clone(), None).unwrap();
 
         fs::write(
             store.root().join("ide-settings.json"),

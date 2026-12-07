@@ -474,6 +474,8 @@ impl Session {
 }
 pub struct Service {
     root: PathBuf,
+    #[cfg(test)]
+    credential_factory: Option<Box<dyn Fn(&str) -> Result<keyring::Entry> + Send + Sync>>,
     config: Mutex<Config>,
     sessions: Mutex<HashMap<String, Arc<AsyncMutex<Option<Session>>>>>,
     cancel: Mutex<HashMap<String, Arc<AtomicBool>>>,
@@ -532,6 +534,8 @@ impl Service {
         Self::validate(&config)?;
         Ok(Arc::new(Self {
             root: root.into(),
+            #[cfg(test)]
+            credential_factory: None,
             config: Mutex::new(config),
             sessions: Mutex::new(HashMap::new()),
             cancel: Mutex::new(HashMap::new()),
@@ -554,6 +558,10 @@ impl Service {
         Ok(())
     }
     fn credential(&self, id: &str) -> Result<keyring::Entry> {
+        #[cfg(test)]
+        if let Some(factory) = &self.credential_factory {
+            return factory(id);
+        }
         let hash = format!(
             "{:x}",
             Sha256::digest(self.root.to_string_lossy().as_bytes())
@@ -1380,6 +1388,60 @@ pub(crate) mod tests {
             },
         )
     }
+    struct SharedTestCredential(Arc<keyring::mock::MockCredential>);
+    impl keyring::credential::CredentialApi for SharedTestCredential {
+        fn set_secret(&self, secret: &[u8]) -> keyring::Result<()> {
+            keyring::credential::CredentialApi::set_secret(self.0.as_ref(), secret)
+        }
+        fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+            keyring::credential::CredentialApi::get_secret(self.0.as_ref())
+        }
+        fn delete_credential(&self) -> keyring::Result<()> {
+            keyring::credential::CredentialApi::delete_credential(self.0.as_ref())
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn service_with_fixture_credentials(root: &Path) -> Arc<Service> {
+        let mut service = Service::open(root).unwrap();
+        let credentials = Mutex::new(HashMap::<String, Arc<keyring::mock::MockCredential>>::new());
+        Arc::get_mut(&mut service).unwrap().credential_factory = Some(Box::new(move |id| {
+            let credential = credentials
+                .lock()
+                .map_err(|_| "Fixture credentials unavailable.")?
+                .entry(id.to_owned())
+                .or_default()
+                .clone();
+            Ok(keyring::Entry::new_with_credential(Box::new(
+                SharedTestCredential(credential),
+            )))
+        }));
+        service
+    }
+
+    #[test]
+    fn fixture_credentials_persist_per_service_without_changing_the_native_default() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let a = service_with_fixture_credentials(first.path());
+        let b = service_with_fixture_credentials(second.path());
+        let id = format!("mcp:{}", Uuid::new_v4());
+        a.credential(&id)
+            .unwrap()
+            .set_password("fixture-secret")
+            .unwrap();
+        assert_eq!(a.token(&id).unwrap(), "fixture-secret");
+        assert_eq!(b.token(&id).unwrap(), "");
+        a.credential(&id).unwrap().delete_credential().unwrap();
+        assert_eq!(a.token(&id).unwrap(), "");
+        assert!(Service::open(first.path())
+            .unwrap()
+            .credential_factory
+            .is_none());
+    }
+
     struct TestCredential(keyring::Entry);
     impl Drop for TestCredential {
         fn drop(&mut self) {
@@ -1391,7 +1453,7 @@ pub(crate) mod tests {
         for mode in ["auth", "sse", "legacy"] {
             let (mut child, server) = http_fixture(mode).await;
             let root = tempfile::tempdir().unwrap();
-            let service = Service::open(root.path()).unwrap();
+            let service = service_with_fixture_credentials(root.path());
             let _credential = TestCredential(service.credential(&server.id).unwrap());
             service
                 .save(server.clone(), Some("fixture-secret".into()))
@@ -1424,6 +1486,35 @@ pub(crate) mod tests {
             service.shutdown();
             child.kill().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires an unlocked native credential store; uses disposable MCP credentials"]
+    async fn native_credential_store_retains_and_clears_mcp_tokens_without_plaintext_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::open(root.path()).unwrap();
+        let server = Server {
+            id: format!("mcp:{}", Uuid::new_v4()),
+            name: "Native credential fixture".into(),
+            transport: "http".into(),
+            url: "http://127.0.0.1:1/mcp".into(),
+            command: String::new(),
+            args: vec![],
+        };
+        let _credential = TestCredential(service.credential(&server.id).unwrap());
+        service
+            .save(server.clone(), Some("native-fixture-secret".into()))
+            .await
+            .unwrap();
+        assert_eq!(service.token(&server.id).unwrap(), "native-fixture-secret");
+        assert!(!fs::read_to_string(root.path().join("mcp.json"))
+            .unwrap()
+            .contains("native-fixture-secret"));
+        service
+            .save(server.clone(), Some(String::new()))
+            .await
+            .unwrap();
+        assert_eq!(service.token(&server.id).unwrap(), "");
     }
     #[tokio::test]
     async fn rejects_authentication_failures_and_cross_origin_sse_without_leaking_server_bodies() {

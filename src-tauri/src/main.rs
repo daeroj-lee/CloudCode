@@ -35,6 +35,7 @@ mod remote_source;
 mod repository;
 mod source_control;
 mod ssh_clone;
+mod tool_output;
 mod update_transaction;
 include!("runtime_commands.rs");
 

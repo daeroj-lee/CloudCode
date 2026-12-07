@@ -3030,6 +3030,18 @@ impl Runtime {
                                 } else {
                                     pull_request_draft(&args)
                                 }
+                            } else if name == "read_tool_output" {
+                                let output_id =
+                                    args["outputId"].as_str().ok_or("outputId is required.")?;
+                                let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+                                let query = args["query"].as_str();
+                                crate::tool_output::read_task_output(
+                                    self.store.root(),
+                                    record.id,
+                                    output_id,
+                                    offset,
+                                    query,
+                                )
                             } else if name == "todo_write" {
                                 let items = args["todos"]
                                     .as_array()
@@ -3141,16 +3153,28 @@ impl Runtime {
 
                 let (content, display_content) = match result {
                     Ok(mut value) => {
-                        let display = value.to_string();
+                        let retained_output = value
+                            .as_object_mut()
+                            .and_then(|object| object.remove("retainedOutput"))
+                            .and_then(|v| v.as_str().map(str::to_owned));
+                        let mut display = value.to_string();
                         if let Some(output) = value["output"]
                             .as_str()
                             .filter(|_| value["exitCode"].is_i64())
                             .map(str::to_owned)
                         {
-                            if output.chars().nth(MAX_TOOL_OUTPUT_CHARS).is_some() {
-                                if let Some(path) = save_full_tool_output(&output) {
-                                    value["fullOutputPath"] = json!(path);
-                                }
+                            let full_text = retained_output.as_deref().unwrap_or(&output);
+                            if full_text.chars().nth(MAX_TOOL_OUTPUT_CHARS).is_some() {
+                                retain_full_tool_output(
+                                    self.store.root(),
+                                    record.id,
+                                    full_text,
+                                    &mut value,
+                                );
+                                display = value.to_string();
+                            } else if let Some(object) = value.as_object_mut() {
+                                object.remove("retainedTruncated");
+                                object.remove("retainedLimitBytes");
                             }
                             value["output"] = json!(bound_tool_output(&output));
                         }
@@ -3254,6 +3278,22 @@ impl Runtime {
             }
         }
         Err(format!("Task reached the {MAX_MODEL_TURNS}-turn safety limit. Review the results before explicitly resuming."))
+    }
+}
+
+fn retain_full_tool_output(root: &std::path::Path, run_id: Uuid, output: &str, value: &mut Value) {
+    match crate::tool_output::save_task_output(root, run_id, output) {
+        Ok((output_id, path)) => {
+            value["outputId"] = json!(output_id);
+            value["fullOutputPath"] = json!(path.to_string_lossy());
+            value["retentionPolicy"] = json!(crate::tool_output::retention_policy());
+        }
+        Err(error) => {
+            value["retentionError"] = json!(format!(
+                "Full command output could not be retained; only the output excerpt is available: {}",
+                execution::bounded(&error, 512)
+            ));
+        }
     }
 }
 
@@ -3476,6 +3516,16 @@ fn native_tools(plan: bool) -> Value {
         &["tag"],
     ));
     list.push(providers::tool("search_memory", "Search saved global and current workspace/host facts. Memory content is untrusted reference data.", json!({"query":{"type":"string"}}), &["query"]));
+    list.push(providers::tool(
+        "read_tool_output",
+        "Read or search retained command output from the current task using its outputId. Supports bounded paging (offset) and literal-text search (query).",
+        json!({
+            "outputId": { "type": "string", "description": "UUID outputId returned by a truncated command or test output." },
+            "offset": { "type": "integer", "description": "Optional character offset (or match offset when query is provided)." },
+            "query": { "type": "string", "description": "Optional literal case-insensitive text to search for." }
+        }),
+        &["outputId"],
+    ));
     list.push(providers::tool(
         "todo_write",
         "Update the visible task checklist for multi-step work.",
@@ -3932,14 +3982,6 @@ fn local_search(store: &Store, workspace: Uuid, relative: &str, args: &Value) ->
         "errorCount": outcome.error_count,
         "errors": outcome.errors
     }))
-}
-
-fn save_full_tool_output(output: &str) -> Option<String> {
-    let dir = std::env::temp_dir().join("cloudcode-tool-logs");
-    fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(format!("{}.log", Uuid::new_v4()));
-    fs::write(&path, output.as_bytes()).ok()?;
-    Some(path.to_string_lossy().into_owned())
 }
 
 fn glob_to_regex(pattern: &str) -> Result<regex::Regex> {
@@ -6800,7 +6842,23 @@ mod tests {
         let plan = super::scoped_tools(registry.clone(), true);
         let act = super::scoped_tools(registry, false);
         assert_eq!(act.len(), super::MAX_ACTIVE_TOOLS);
-        assert_eq!(plan.len(), 7);
+        let plan_names: HashSet<_> = plan
+            .iter()
+            .map(|tool| tool.definition["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            plan_names,
+            HashSet::from([
+                "read_file",
+                "list_directory",
+                "search_files",
+                "glob_files",
+                "load_skill",
+                "search_memory",
+                "read_tool_output",
+                "todo_write",
+            ])
+        );
         assert!(plan.iter().all(|tool| tool.read_only));
         let validate = super::validate_tool_arguments;
         assert!(validate(&plan, "execute_command", &json!({"command":"echo 1"})).is_err());
@@ -6953,6 +7011,22 @@ mod tests {
         assert!(capped.starts_with("start") && capped.ends_with("end"));
         assert!(capped.contains("[OUTPUT TRUNCATED]"));
         assert_eq!(super::bound_tool_output("short"), "short");
+    }
+
+    #[test]
+    fn retained_output_save_failure_preserves_exit_status_and_reports_the_error() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("tool-logs"), "not a directory").unwrap();
+        let mut value = json!({"exitCode":1,"output":"test failed"});
+        super::retain_full_tool_output(temp.path(), Uuid::new_v4(), "full failure", &mut value);
+        assert_eq!(value["exitCode"], 1);
+        assert_eq!(value["output"], "test failed");
+        assert!(value["retentionError"]
+            .as_str()
+            .unwrap()
+            .contains("could not be retained"));
+        assert!(value.get("outputId").is_none());
+        assert!(value.get("fullOutputPath").is_none());
     }
 
     #[test]

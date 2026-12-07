@@ -463,6 +463,7 @@ pub fn run_limited(
         }
     });
     let output = Arc::new(Mutex::new(String::new()));
+    let retained = Arc::new(Mutex::new((String::new(), false)));
     let mut readers = Vec::new();
     for (stream_index, mut stream) in [
         Box::new(child.stdout.take().ok_or("Missing stdout")?) as Box<dyn Read + Send>,
@@ -472,6 +473,7 @@ pub fn run_limited(
     .enumerate()
     {
         let output = output.clone();
+        let retained = retained.clone();
         let emit = emit.clone();
         readers.push(std::thread::spawn(move || {
             let mut buf = [0; 4096];
@@ -485,6 +487,22 @@ pub fn run_limited(
                     result.push_str(&text);
                     if result.len() > 32768 {
                         *result = bounded(&result, 16384);
+                    }
+                }
+                if let Ok(mut full) = retained.lock() {
+                    if !full.1 {
+                        let remaining =
+                            crate::tool_output::MAX_RETAINED_OUTPUT_BYTES.saturating_sub(full.0.len());
+                        if text.len() <= remaining {
+                            full.0.push_str(&text);
+                        } else {
+                            let mut end = remaining;
+                            while end > 0 && !text.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            full.0.push_str(&text[..end]);
+                            full.1 = true;
+                        }
                     }
                 }
             }
@@ -518,7 +536,19 @@ pub fn run_limited(
         std::thread::sleep(Duration::from_millis(10));
     }
     let text = output.lock().map_err(|e| e.to_string())?.clone();
-    outcome.map(|code| json!({"exitCode":code,"output":bounded(&text, 16000)}))
+    let (retained_text, retained_truncated) = {
+        let guard = retained.lock().map_err(|e| e.to_string())?;
+        (guard.0.clone(), guard.1)
+    };
+    outcome.map(|code| {
+        json!({
+            "exitCode": code,
+            "output": bounded(&text, 16000),
+            "retainedOutput": retained_text,
+            "retainedTruncated": retained_truncated,
+            "retainedLimitBytes": crate::tool_output::MAX_RETAINED_OUTPUT_BYTES,
+        })
+    })
 }
 pub fn execute(
     store: &Store,
@@ -770,5 +800,28 @@ mod batching_tests {
             "terminal-exit"
         );
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn run_captures_retained_output_before_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(dir.path().to_path_buf()).unwrap();
+        let workspace = store.add_workspace(dir.path().to_path_buf()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let emit: Events = Arc::new(|_| {});
+        let command = if cfg!(windows) {
+            "0..240 | ForEach-Object { if ($_ -eq 120) { 'HIDDEN_FAILURE_MARKER_120' } else { ('pad_' + $_ + '_' + ('x' * 90)) } }"
+        } else {
+            "i=0; while [ $i -lt 240 ]; do if [ $i -eq 120 ]; then echo HIDDEN_FAILURE_MARKER_120; else printf 'pad_%d_%090d\\n' $i 0; fi; i=$((i+1)); done"
+        };
+        let result = execute(&store, workspace.id, &Target::Local, command, cancel, emit).unwrap();
+        let preview = result["output"].as_str().unwrap();
+        let retained = result["retainedOutput"].as_str().unwrap();
+        assert!(preview.len() <= 16100);
+        assert!(retained.len() > 20000);
+        assert!(preview.len() < retained.len());
+        assert!(!preview.contains("HIDDEN_FAILURE_MARKER_120"));
+        assert!(retained.contains("HIDDEN_FAILURE_MARKER_120"));
+        assert_eq!(result["retainedTruncated"], false);
     }
 }
