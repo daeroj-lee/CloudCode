@@ -435,7 +435,7 @@ export class AutorouteService extends EventEmitter {
           killer.once('error', resolve);
           killer.once('close', resolve);
         });
-      } else child.kill('SIGTERM');
+      } else if (typeof child.kill === 'function') child.kill('SIGTERM');
     }
     this.#child = null;
     this.#state = 'stopped';

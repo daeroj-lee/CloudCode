@@ -28,7 +28,7 @@ export function normalizeMcpConnector(value) {
   }
   const command = typeof value.command === 'string' ? value.command.trim() : '';
   const args = Array.isArray(value.args) ? value.args : [];
-  const safePathCommand = path.isAbsolute(command) && /\.(?:exe|com|cmd)$/i.test(command);
+  const safePathCommand = path.isAbsolute(command) && (process.platform === 'win32' ? /\.(?:exe|com|cmd)$/i.test(command) : !/[\0\r\n]/.test(command));
   const safePathLookup = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(command);
   if (!safePathCommand && !safePathLookup) throw new Error('Choose an absolute executable path or a simple command available on PATH, such as npx.');
   if (args.length > 32 || args.some(argument => typeof argument !== 'string' || argument.length > 1024 || /[\0\r\n]/.test(argument))) {
@@ -68,7 +68,9 @@ export function discoverAiMemoryConnector(env = process.env) {
   ])].filter(candidate => candidate && existsSync(candidate));
   const entry = entries[0];
   if (!entry) return null;
-  const executableName = /\.py$/i.test(entry) ? 'python.exe' : 'node.exe';
+  const executableName = /\.py$/i.test(entry)
+    ? (process.platform === 'win32' ? 'python.exe' : 'python3')
+    : (process.platform === 'win32' ? 'node.exe' : 'node');
   const overrideCommand = /\.py$/i.test(entry) ? env.CLOUDCODE_PYTHON_PATH : env.CLOUDCODE_NODE_PATH;
   const pathValue = Object.entries(env).find(([name]) => name.toLowerCase() === 'path')?.[1] || '';
   const command = [overrideCommand, ...String(pathValue).split(path.delimiter).map(directory => path.join(directory.replace(/^"|"$/g, ''), executableName))]
