@@ -45,6 +45,7 @@ const AGENTS: &[(&str, &str)] = &[
 ];
 const DOUBLECHECK: &str = include_str!("../resources/doublecheck.md");
 const FAST_ANYTHING: &str = include_str!("../resources/fast-anything.md");
+const VISUALIZE: &str = include_str!("../resources/visualize.md");
 const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
     (
         "doublecheck",
@@ -55,6 +56,11 @@ const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
         "fast-anything",
         FAST_ANYTHING,
         "Profile a workload, optimize a measured hotspot, and verify correctness and speed.",
+    ),
+    (
+        "visualize",
+        VISUALIZE,
+        "Build interactive, voice-guided 2D/3D visual explanations as standalone offline HTML.",
     ),
 ];
 
@@ -317,7 +323,7 @@ impl Service {
             .chain(
                 available_builtins(&config)
                     .filter(|(tag, _, _)| {
-                        *tag == "fast-anything"
+                        (*tag == "fast-anything" || *tag == "visualize")
                             && !selection
                                 .skills
                                 .iter()
@@ -486,6 +492,49 @@ mod tests {
             .unwrap()
             .iter()
             .any(|skill| skill["tag"] == "fast-anything"));
+    }
+
+    #[test]
+    fn visualize_supports_catalog_mentions_and_existing_custom_tags() {
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::open(root.path()).unwrap();
+        let (_, compact) = service
+            .resolve_prompt(None, "Explain how a turbofan works")
+            .unwrap();
+        assert!(compact.contains("- @visualize: Build interactive, voice-guided 2D/3D visual explanations"));
+        assert!(!compact.contains("check-studio.mjs"));
+        let (selected, explicit) = service
+            .resolve_prompt(None, "@VISUALIZE explain how an LRU cache works")
+            .unwrap();
+        assert_eq!(selected.skills, ["visualize"]);
+        assert!(explicit.contains("check-studio.mjs"));
+        assert_eq!(
+            service.get_skill("@visualize").unwrap().prompt,
+            VISUALIZE
+        );
+        assert!(service.catalog().unwrap()["builtinSkills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|skill| skill["tag"] == "visualize"));
+
+        let legacy = json!({"skills":[{"id":"cd34","tag":"VISUALIZE","prompt":"Existing custom visualize workflow."}]});
+        fs::write(root.path().join("agent-context.json"), legacy.to_string()).unwrap();
+        let service = Service::open(root.path()).unwrap();
+        assert_eq!(
+            service.get_skill("visualize").unwrap().prompt,
+            "Existing custom visualize workflow."
+        );
+        let (_, explicit) = service
+            .resolve_prompt(None, "@visualize explain how a lock works")
+            .unwrap();
+        assert!(explicit.contains("Existing custom visualize workflow."));
+        assert!(!explicit.contains("check-studio.mjs"));
+        assert!(!service.catalog().unwrap()["builtinSkills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|skill| skill["tag"] == "visualize"));
     }
 
     #[test]
