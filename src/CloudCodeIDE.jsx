@@ -1217,7 +1217,37 @@ export default function CloudCodeIDE({ native = null, approvalReview = null } = 
         onNewWindow={openCurrentWorkspaceWindow} onEdit={runEditCommand} onSettings={() => native ? native.settings(activeWorkspaceId) : setShowSettingsPanel(true)}
         onCompanion={native ? undefined : () => { try { const current = globalThis.cloudCodeDesktop.duckSettings(); globalThis.cloudCodeDesktop.saveDuckSettings({ ...current, enabled: true }); } catch (error) { setLayoutNotice(error.message); } }}
         onPanelSettings={() => setShowPanelMenu(true)} onTheme={applyTheme} onPanelVisible={setPanelVisible}
-        onShowAllPanels={() => saveHiddenPanels([])} onResetPanels={resetPanels} />
+        onShowAllPanels={() => saveHiddenPanels([])} onResetPanels={resetPanels}
+        leftPanelVisible={!hiddenPanels.includes(panelIds.find(id => layout[id] === 'left') || 'explorer')}
+        rightPanelVisible={!hiddenPanels.includes(panelIds.find(id => layout[id] === 'right') || 'assistant')}
+        allPanelsVisible={hiddenPanels.length === 0}
+        onToggleLeftPanel={() => {
+          const leftId = panelIds.find(id => layout[id] === 'left') || 'explorer';
+          setPanelVisible(leftId, hiddenPanels.includes(leftId));
+        }}
+        onToggleRightPanel={() => {
+          const rightId = panelIds.find(id => layout[id] === 'right') || 'assistant';
+          setPanelVisible(rightId, hiddenPanels.includes(rightId));
+        }}
+        onToggleOverallPanels={() => {
+          if (hiddenPanels.length > 0) saveHiddenPanels([]);
+          else {
+            const centerId = panelIds.find(id => layout[id] === 'center') || 'editor';
+            focusPanel(centerId);
+          }
+        }}
+        searchChats={workspaceChats.map(chat => ({ id: chat.id, title: chat.title, updatedAt: chat.updatedAt, createdAt: chat.createdAt, active: chat.id === activeChatId }))}
+        searchFiles={files.map(file => ({ id: file.id, name: file.name, path: file.path }))}
+        onSelectSearchChat={chatId => {
+          selectChat(chatId);
+          changeWorkspaceView('chat');
+          setPanelVisible('assistant', true);
+        }}
+        onSelectSearchFile={fileId => {
+          setActiveFileId(fileId);
+          setPanelVisible('editor', true);
+          changeWorkspaceView('code');
+        }} />
       <div className="workspace-viewbar">
         <div className="workspace-view-switch" role="group" aria-label="Workspace view">
           <button type="button" aria-pressed={workspaceView === 'chat'} onClick={() => changeWorkspaceView('chat')}><MessageSquare />Chat</button>
