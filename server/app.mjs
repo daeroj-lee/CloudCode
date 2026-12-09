@@ -48,9 +48,26 @@ async function jsonBody(req) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
-export function createCompanion({ allowed = [], discover = discoverHosts, run = runSsh, connections = createSshConnectionManager(), token = randomBytes(32).toString('hex'), privacyMode = false, memory = null, imageStore = null, mcp = null, agentTools = null, taskExecution = null, autoroute = null, contextSettings = () => ({}), onPrivacyChange = null, acquireResources = null } = {}) {
+export function parsePublicOrigin(raw) {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value) return null;
+  let parsed;
+  try { parsed = new URL(value); }
+  catch { throw new Error('Invalid public origin URL.'); }
+  const loopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) {
+    throw new Error('Public origin must use https:// (or loopback http://).');
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname !== '/') {
+    throw new Error('Public origin must be an origin only (for example https://code.jdlsys.com).');
+  }
+  return { origin: parsed.origin, host: parsed.host };
+}
+
+export function createCompanion({ allowed = [], discover = discoverHosts, run = runSsh, connections = createSshConnectionManager(), token = randomBytes(32).toString('hex'), privacyMode = false, publicOrigin = '', memory = null, imageStore = null, mcp = null, agentTools = null, taskExecution = null, autoroute = null, contextSettings = () => ({}), onPrivacyChange = null, acquireResources = null } = {}) {
   const allowlist = new Set(allowed);
   if (![...allowlist].every(validAlias)) throw new Error('Invalid startup allowlist.');
+  const parsedPublic = parsePublicOrigin(publicOrigin);
   let busy = false;
   let chatBusy = false;
   const harnesses = new Map();
@@ -121,11 +138,14 @@ export function createCompanion({ allowed = [], discover = discoverHosts, run = 
   };
   const server = http.createServer(async (req, res) => {
     const origin = `http://127.0.0.1:${server.address().port}`;
+    const allowedHosts = new Set([new URL(origin).host, ...(parsedPublic ? [parsedPublic.host] : [])]);
+    const allowedOrigins = new Set([origin, ...(parsedPublic ? [parsedPublic.origin] : [])]);
+    const sameOriginJson = request => Boolean(request.headers.origin && allowedOrigins.has(request.headers.origin) && request.headers['content-type'] === 'application/json');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
-    if (req.headers.host !== new URL(origin).host || (req.headers.origin && req.headers.origin !== origin)
+    if (!allowedHosts.has(req.headers.host) || (req.headers.origin && !allowedOrigins.has(req.headers.origin))
       || req.headers['sec-fetch-site'] === 'cross-site') return send(res, 403, { error: 'Untrusted origin or host.' });
     let pathname;
     try { pathname = decodeURIComponent(new URL(req.url, origin).pathname); }
@@ -136,7 +156,7 @@ export function createCompanion({ allowed = [], discover = discoverHosts, run = 
       if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return send(res, 401, { error: 'Launch token required.' });
       let releaseResources, providerBody;
       try {
-        if (/^\/api\/(ollama|freeapi|autoroute|codex|antigravity)\//.test(pathname) && req.method === 'POST' && req.headers.origin === origin && req.headers['content-type'] === 'application/json') {
+        if (/^\/api\/(ollama|freeapi|autoroute|codex|antigravity)\//.test(pathname) && req.method === 'POST' && sameOriginJson(req)) {
           if (privacyEnabled && !pathname.startsWith('/api/ollama/')) return send(res, 403, { error: 'Local-only mode blocks external AI routing.' });
           providerBody = await jsonBody(req);
           if (pathname.includes('/chat') && chatBusy) return send(res, 409, { error: 'An AI reply is already in progress.' });
@@ -145,7 +165,7 @@ export function createCompanion({ allowed = [], discover = discoverHosts, run = 
         }
         if (pathname === '/api/privacy' && req.method === 'GET') return send(res, 200, { enabled: privacyEnabled, networkPolicy: privacyEnabled ? 'loopback-only' : 'connected', externalProvidersBlocked: privacyEnabled });
         if (pathname === '/api/privacy' && req.method === 'POST') {
-          if (req.headers.origin !== origin || req.headers['content-type'] !== 'application/json') return send(res, 403, { error: 'Same-origin JSON required.' });
+          if (!sameOriginJson(req)) return send(res, 403, { error: 'Same-origin JSON required.' });
           const body = await jsonBody(req);
           if (typeof body?.enabled !== 'boolean') return send(res, 400, { error: 'Privacy mode must be true or false.' });
           const previous = privacyEnabled;
@@ -155,7 +175,7 @@ export function createCompanion({ allowed = [], discover = discoverHosts, run = 
           return send(res, 200, { enabled: privacyEnabled, networkPolicy: privacyEnabled ? 'loopback-only' : 'connected', externalProvidersBlocked: privacyEnabled });
         }
         if (pathname === '/api/harness/steer' && req.method === 'POST') {
-          if (req.headers.origin !== origin || req.headers['content-type'] !== 'application/json') return send(res, 403, { error: 'Same-origin JSON required.' });
+          if (!sameOriginJson(req)) return send(res, 403, { error: 'Same-origin JSON required.' });
           const body = await jsonBody(req), task = harnesses.get(body.harnessId);
           if (!task || task.windowId !== body.windowId || task.workspaceId !== body.workspaceId || task.chatId !== body.chatId) return send(res, 409, { error: 'Task ended or belongs to another chat. Keep your correction and send it as a follow-up.' });
           const accepted = task.harness.steer(body.text);
@@ -168,7 +188,7 @@ export function createCompanion({ allowed = [], discover = discoverHosts, run = 
           return send(res, 200, { entries: memory.list(workspaceId) });
         }
         if (memory && ['/api/memory/save', '/api/memory/delete'].includes(pathname) && req.method === 'POST') {
-          if (req.headers.origin !== origin || req.headers['content-type'] !== 'application/json') return send(res, 403, { error: 'Same-origin JSON required.' });
+          if (!sameOriginJson(req)) return send(res, 403, { error: 'Same-origin JSON required.' });
           const body = await jsonBody(req);
           return send(res, 200, pathname.endsWith('/save') ? memory.save(body.entry, body.id) : memory.remove(body.id));
         }
@@ -176,7 +196,7 @@ export function createCompanion({ allowed = [], discover = discoverHosts, run = 
           return send(res, 200, { ...(await webToolStatus()), enabled: !privacyEnabled });
         }
         if (['/api/tools/search_web', '/api/tools/read_url', '/api/tools/browse_page', '/api/tools/browse_web', '/api/tools/scrape_url'].includes(pathname) && req.method === 'POST') {
-          if (req.headers.origin !== origin || req.headers['content-type'] !== 'application/json') return send(res, 403, { error: 'Same-origin JSON required.' });
+          if (!sameOriginJson(req)) return send(res, 403, { error: 'Same-origin JSON required.' });
           if (privacyEnabled) return send(res, 403, { error: 'Local-only mode blocks web browsing tools.' });
           const body = await jsonBody(req);
           const controller = new AbortController();
@@ -186,7 +206,7 @@ export function createCompanion({ allowed = [], discover = discoverHosts, run = 
           finally { res.off('close', cancel); }
         }
         if (['/api/ollama/chat/stream', '/api/freeapi/chat/stream', '/api/autoroute/chat/stream', '/api/codex/chat/stream', '/api/antigravity/chat/stream'].includes(pathname) && req.method === 'POST') {
-          if (req.headers.origin !== origin || req.headers['content-type'] !== 'application/json') return send(res, 403, { error: 'Same-origin JSON required.' });
+          if (!sameOriginJson(req)) return send(res, 403, { error: 'Same-origin JSON required.' });
           const parsedBody = withImages(await withAgentProfile(withTools({ ...providerBody, requestProvider: pathname.split('/')[2] })), pathname);
           const body = pathname.startsWith('/api/autoroute/') ? { ...parsedBody, service: 'autoroute' } : parsedBody;
           if (body.service === 'autoroute' && !autoroute) return send(res, 503, { error: 'Managed connected-provider routing is unavailable. Start Autoroute in the CloudCode desktop app.' });
@@ -216,7 +236,7 @@ export function createCompanion({ allowed = [], discover = discoverHosts, run = 
           return;
         }
         if (['/api/ollama/models', '/api/ollama/chat', '/api/antigravity/models', '/api/antigravity/chat', '/api/antigravity/signin', '/api/codex/models', '/api/codex/chat', '/api/codex/signin', '/api/freeapi/models', '/api/freeapi/validate', '/api/freeapi/chat', '/api/autoroute/models', '/api/autoroute/validate', '/api/autoroute/chat'].includes(pathname) && req.method === 'POST') {
-          if (req.headers.origin !== origin || req.headers['content-type'] !== 'application/json') return send(res, 403, { error: 'Same-origin JSON required.' });
+          if (!sameOriginJson(req)) return send(res, 403, { error: 'Same-origin JSON required.' });
           const parsedBody = pathname.endsWith('/chat') ? withImages(await withAgentProfile(withTools({ ...providerBody, requestProvider: pathname.split('/')[2] })), pathname) : providerBody;
           const body = pathname.startsWith('/api/autoroute/') ? { ...parsedBody, service: 'autoroute' } : parsedBody;
           if (body.service === 'autoroute' && !autoroute) return send(res, 503, { error: 'Managed connected-provider routing is unavailable. Start Autoroute in the CloudCode desktop app.' });
@@ -257,7 +277,7 @@ export function createCompanion({ allowed = [], discover = discoverHosts, run = 
         }
         if (pathname === '/api/connections' && req.method === 'GET') return send(res, 200, { hosts: connections.status() });
         if (['/api/connect', '/api/disconnect'].includes(pathname) && req.method === 'POST') {
-          if (req.headers.origin !== origin || req.headers['content-type'] !== 'application/json') return send(res, 403, { error: 'Same-origin JSON required.' });
+          if (!sameOriginJson(req)) return send(res, 403, { error: 'Same-origin JSON required.' });
           const body = await jsonBody(req);
           if (!body || !validAlias(body.alias) || body.confirm !== body.alias) return send(res, 400, { error: 'Explicit alias confirmation required.' });
           if (!allowlist.has(body.alias)) return send(res, 403, { error: 'This host is not authorized in the companion startup allowlist.' });
@@ -266,7 +286,7 @@ export function createCompanion({ allowed = [], discover = discoverHosts, run = 
           return send(res, 200, pathname === '/api/connect' ? await connections.connect(body.alias) : connections.disconnect(body.alias));
         }
         if (['/api/check', '/api/execute'].includes(pathname) && req.method === 'POST') {
-          if (req.headers.origin !== origin || req.headers['content-type'] !== 'application/json') return send(res, 403, { error: 'Same-origin JSON required.' });
+          if (!sameOriginJson(req)) return send(res, 403, { error: 'Same-origin JSON required.' });
           if (busy) return send(res, 409, { error: 'An SSH request is already running.' });
           const body = await jsonBody(req);
           if (!body || !validAlias(body.alias) || body.confirm !== body.alias) return send(res, 400, { error: 'Explicit alias confirmation required.' });
