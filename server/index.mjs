@@ -1,6 +1,5 @@
-import { createCompanion } from './app.mjs';
+import { createCompanion, resolveAuthToken } from './app.mjs';
 import { createMemoryStore } from '../desktop/memory-store.mjs';
-import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -19,11 +18,7 @@ for (let i = 0; i < args.length; i++) {
   else throw new Error('Usage: npm start -- [--allow-host ALIAS] [--api-keys-file PATH] [--public-origin URL] [--token-file PATH] [--privacy-mode]');
 }
 if (apiKeysFile) process.env.CLOUDCODE_API_KEYS_FILE = apiKeysFile;
-let token = process.env.CLOUDCODE_AUTH_TOKEN || '';
-if (!token && tokenFile) token = readFileSync(tokenFile, 'utf8').trim();
-if (token && !/^[A-Za-z0-9._-]{32,256}$/.test(token)) {
-  throw new Error('Configured auth token must be 32-256 URL-safe characters.');
-}
+const token = resolveAuthToken({ authToken: process.env.CLOUDCODE_AUTH_TOKEN, tokenFile });
 const { server, token: activeToken } = createCompanion({
   allowed,
   privacyMode,

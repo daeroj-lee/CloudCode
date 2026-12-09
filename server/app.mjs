@@ -1,6 +1,7 @@
 import http from 'node:http';
 import { createLiveHarness } from './live-harness.mjs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -46,6 +47,17 @@ async function jsonBody(req) {
     chunks.push(chunk);
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
+export function resolveAuthToken({ authToken, tokenFile = '', readFile = readFileSync } = {}) {
+  const hasAuthToken = authToken !== undefined;
+  const resolvedTokenFile = typeof tokenFile === 'string' ? tokenFile.trim() : '';
+  if (!hasAuthToken && !resolvedTokenFile) return '';
+  const token = (hasAuthToken ? String(authToken) : readFile(resolvedTokenFile, 'utf8')).trim();
+  if (!/^[A-Za-z0-9._-]{32,256}$/.test(token)) {
+    throw new Error('Configured auth token must be 32-256 URL-safe characters.');
+  }
+  return token;
 }
 
 export function parsePublicOrigin(raw) {
@@ -145,11 +157,20 @@ export function createCompanion({ allowed = [], discover = discoverHosts, run = 
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
-    if (!allowedHosts.has(req.headers.host) || (req.headers.origin && !allowedOrigins.has(req.headers.origin))
-      || req.headers['sec-fetch-site'] === 'cross-site') return send(res, 403, { error: 'Untrusted origin or host.' });
+    if (!allowedHosts.has(req.headers.host) || (req.headers.origin && !allowedOrigins.has(req.headers.origin))) {
+      return send(res, 403, { error: 'Untrusted origin or host.' });
+    }
     let pathname;
     try { pathname = decodeURIComponent(new URL(req.url, origin).pathname); }
     catch { return send(res, 400, { error: 'Invalid URL.' }); }
+    const isCrossSite = req.headers['sec-fetch-site'] === 'cross-site';
+    const isCrossSiteNavigation = isCrossSite
+      && !pathname.startsWith('/api/')
+      && ['GET', 'HEAD'].includes(req.method)
+      && req.headers['sec-fetch-mode'] === 'navigate';
+    if (isCrossSite && !isCrossSiteNavigation) {
+      return send(res, 403, { error: 'Untrusted origin or host.' });
+    }
     if (pathname.startsWith('/api/')) {
       const actual = Buffer.from(req.headers.authorization || '');
       const expected = Buffer.from(`Bearer ${token}`);

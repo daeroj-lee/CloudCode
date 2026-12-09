@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { createCompanion, parsePublicOrigin } from '../server/app.mjs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createCompanion, parsePublicOrigin, resolveAuthToken } from '../server/app.mjs';
 
 function request(port, { method = 'GET', path = '/', headers = {}, body = null }) {
   return new Promise((resolve, reject) => {
@@ -74,9 +77,48 @@ test('createCompanion allows configured publicOrigin while still blocking forged
   });
   assert.equal(crossSite.status, 403);
 
+  const crossSiteNav = await request(port, {
+    path: '/',
+    headers: {
+      Host: 'code.jdlsys.com',
+      'Sec-Fetch-Site': 'cross-site',
+      'Sec-Fetch-Mode': 'navigate',
+    },
+  });
+  assert.notEqual(crossSiteNav.status, 403);
+
+  const crossSiteApiNav = await request(port, {
+    path: '/api/hosts',
+    headers: {
+      Host: 'code.jdlsys.com',
+      'Sec-Fetch-Site': 'cross-site',
+      'Sec-Fetch-Mode': 'navigate',
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  assert.equal(crossSiteApiNav.status, 403);
+
   const missingToken = await request(port, {
     path: '/api/hosts',
     headers: { Host: 'code.jdlsys.com', Origin: 'https://code.jdlsys.com' },
   });
   assert.equal(missingToken.status, 401);
+});
+
+test('resolveAuthToken rejects empty token files and empty env tokens', t => {
+  assert.equal(resolveAuthToken({}), '');
+
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'cloudcode-token-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const emptyFile = path.join(dir, 'empty.token');
+  writeFileSync(emptyFile, '   \n', 'utf8');
+  assert.throws(() => resolveAuthToken({ tokenFile: emptyFile }), /32-256 URL-safe/);
+  assert.throws(() => resolveAuthToken({ authToken: '' }), /32-256 URL-safe/);
+
+  const validToken = 'a'.repeat(32);
+  const validFile = path.join(dir, 'valid.token');
+  writeFileSync(validFile, ` ${validToken}\n`, 'utf8');
+  assert.equal(resolveAuthToken({ tokenFile: validFile }), validToken);
+  assert.equal(resolveAuthToken({ authToken: ` ${validToken} ` }), validToken);
 });
